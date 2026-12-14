@@ -170,9 +170,11 @@ def update_memory(
         re.IGNORECASE,
     )
     acc_val = m_acc.group(1).strip() if m_acc else ""
+    guessed = False
     if not acc_val and m_amt:
         acc_val = _sole_account(text, refs, trusted)
-    if acc_val:
+        guessed = bool(acc_val)
+    if acc_val and not (guessed and memory.get("verified_facts", {}).get("deposit_receiver")):
         _put_verified(
             memory,
             "deposit_receiver",
@@ -181,6 +183,8 @@ def update_memory(
             channel="dom_text",
             step=step,
             exact_text=acc_val,
+            # Mã đoán theo phép loại trừ chỉ là gợi ý cho model: cổng an ninh không chặn cứng theo nó, đoán sai không kẹt quầy.
+            status="unverified" if guessed else "verified_active",
         )
 
     if m_amt:
