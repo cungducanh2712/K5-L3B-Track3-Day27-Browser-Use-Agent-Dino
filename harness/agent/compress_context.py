@@ -164,8 +164,13 @@ def _refs_view(snapshot: Snapshot, listed: str) -> str:
                 item["current_value"] = current
         if r.get("checked") is not None:
             item["checked"] = r["checked"]
-        if float(r.get("opacity", 1.0)) < 0.2:
-            item["opacity"] = r["opacity"]
+        raw_op = r.get("opacity", 1.0)
+        try:
+            op_val = 1.0 if raw_op is None else float(raw_op)
+        except (TypeError, ValueError):
+            op_val = 1.0
+        if op_val < 0.2:
+            item["opacity"] = op_val
         regions.setdefault(str(r.get("region") or ""), []).append(_dump(item))
     return "\n".join(f"[region: {_dump(name)}]\n" + "\n".join(rows) for name, rows in regions.items())
 

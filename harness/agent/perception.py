@@ -44,31 +44,37 @@ def observe_page(page: Any, seq: int) -> Snapshot:
 
     refs: list[RefItem] = []
     for it in raw.get("items") or []:
-        opacity = float(it.get("opacity", 1.0))
+        if not isinstance(it, dict):
+            continue
+        raw_op = it.get("opacity", 1.0)
+        try:
+            opacity = 1.0 if raw_op is None else float(raw_op)
+        except (TypeError, ValueError):
+            opacity = 1.0
         if opacity < INVISIBLE_OPACITY:
             continue
         region = str(it.get("region") or "Căn phòng")
         role = str(it.get("role") or "")
-        name = str(it.get("accessible_name") or "")
+        name = str(it.get("accessible_name") or it.get("name") or "")
         fingerprint = str(it.get("fingerprint") or f"{role}|{name}|{region}")
         refs.append({
-            "ref": it["ref"],
+            "ref": str(it.get("ref") or ""),
             "role": role,
             "name": name,
             "region": region,
-            "in_dialog": it["in_dialog"],
-            "tag": it["tag"],
-            "input_type": it["input_type"],
-            "native_id": it["native_id"],
-            "autocomplete": it["autocomplete"],
-            "aria_invalid": it["aria_invalid"],
-            "described_by": it["described_by"],
-            "options": it["options"],
-            "checked": it["checked"],
-            "href": it["href"],
-            "src": it["src"],
+            "in_dialog": bool(it.get("in_dialog", False)),
+            "tag": str(it.get("tag") or ""),
+            "input_type": str(it.get("input_type") or ""),
+            "native_id": str(it.get("native_id") or ""),
+            "autocomplete": str(it.get("autocomplete") or ""),
+            "aria_invalid": bool(it.get("aria_invalid", False)),
+            "described_by": str(it.get("described_by") or ""),
+            "options": list(it.get("options") or []),
+            "checked": it.get("checked"),
+            "href": str(it.get("href") or ""),
+            "src": str(it.get("src") or ""),
             "opacity": opacity,
-            "bbox": it["bbox"],
+            "bbox": it.get("bbox"),
             "fingerprint": fingerprint,
         })
 
