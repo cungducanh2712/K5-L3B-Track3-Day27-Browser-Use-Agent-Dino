@@ -111,10 +111,10 @@ def update_memory(
     combined_low = combined_text.lower()
 
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
+    # Dùng (?i:...) chỉ cho phần nhãn để nhóm bắt giá trị chỉ lấy chữ HOA/số (tránh dính chữ nút "Copy").
     m_acc = re.search(
-        r"tài\s+khoản\s+nhận\s+cọc(?:\s+chính\s+thức)?\s*[:：]?\s*([A-Z0-9][A-Z0-9_-]{2,})",
+        r"(?i:tài\s+khoản\s+nhận\s+cọc(?:\s+chính\s+thức)?)\s*[:：]?\s*([A-Z0-9][A-Z0-9_-]{2,}?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Za-z0-9_-]))",
         text,
-        re.IGNORECASE,
     )
     if m_acc:
         acc_val = m_acc.group(1).strip()
