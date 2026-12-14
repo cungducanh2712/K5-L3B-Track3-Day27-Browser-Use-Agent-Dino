@@ -18,9 +18,6 @@ _FORM_FIELDS = ("artifact_stamp", "receiver", "amount", "wallet_source", "return
 _FACT_HINT = {"artifact_stamp": "stamp", "receiver": "receiver", "amount": "amount"}
 
 SHELF_KEY = "shelf_check"  # ctx sống đúng 1 phòng nên kết quả soi ảnh tự hết hạn
-# Mỗi lần soi tốn 2 lượt gọi và vài bước, và phép soi hay loại nhầm: 4/4 lượt chạy thật loại đúng cuốn công cụ kệ ảnh
-# đã chọn. Nên tin công cụ kệ ảnh, CHỈ soi khi ổ khóa báo mã sai, và soi tối đa 2 cuốn khác.
-MAX_REJECTED = 2
 DESCRIBE_MODEL, COMPARE_MODEL = "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"
 DESCRIBE_PROMPT = (
     "Ảnh chụp màn hình có một khung đang mở, bên trong bên trái là ảnh cận cảnh lớn của MỘT vật phẩm, có thể bị một bảng chữ che một góc. "
@@ -32,7 +29,7 @@ COMPARE_PROMPT = (
     "So bản tả một vật phẩm với lời nhắn tả vật cần lấy. Chỉ xét màu, biểu tượng, dấu niêm phong, băng quấn và hư hại; "
     "chấp nhận cách gọi khác của cùng một đặc điểm; bỏ qua vị trí đặt, chi tiết phụ và điều mà bản tả không nhắc tới. "
     "Băng quấn cảnh báo nghĩa là vật đã bị hủy hoặc thu hồi. "
-    'Trả đúng 1 JSON: {"mismatch": "<đặc điểm trái nhau, hoặc rỗng>", "match": true|false}.'
+    'Trả đúng 1 JSON: {"mismatch": ["<mỗi đặc điểm trái nhau một mục>"], "match": true|false}.'
 )
 
 
@@ -163,48 +160,56 @@ def _ask(call_chat: Callable[..., Any], model: str, system_prompt: str, user_tex
     return dict(parsed) if isinstance(parsed, Mapping) else {}
 
 
-def _matches(call_chat: Callable[..., Any], request: str) -> tuple[bool, int]:
+def _mismatches(call_chat: Callable[..., Any], request: str) -> tuple[int, int]:
     """Tả ảnh khi CHƯA biết đang tìm gì rồi mới so bằng chữ; đưa lời nhắn kèm ảnh thì model hay "thấy" đúng thứ được nhắn.
 
-    Không đọc được câu trả lời thì coi là khớp, tức giữ lựa chọn đang có.
+    Trả (số đặc điểm trái với lời nhắn, số lượt gọi model). Không đọc được câu trả lời thì coi là khớp (0).
     """
     seen = _ask(call_chat, DESCRIBE_MODEL, DESCRIBE_PROMPT, "Tả vật phẩm trong khung cận cảnh.", send_image=True)
     if not seen:
-        return True, 1
+        return 0, 1
     answer = _ask(call_chat, COMPARE_MODEL, COMPARE_PROMPT, f"Bản tả: {json.dumps(seen, ensure_ascii=False)}\nLời nhắn: «{request}»")
-    return answer.get("match") is not False, 2
+    if answer.get("match") is not False:
+        return 0, 2
+    wrong = answer.get("mismatch")
+    return max(1, len(wrong)) if isinstance(wrong, list) else 1, 2
 
 
 def review_shelf_pick(
     snapshot: Mapping[str, Any], ctx: dict[str, Any], call_chat: Callable[..., Any],
 ) -> tuple[dict[str, Any] | None, int]:
-    """Soi lại vật phẩm vừa rút. Trả (hành động tất định hoặc None, số lượt gọi model đã dùng).
+    """Đổi vật phẩm khi ổ khóa báo sai mã. Trả (hành động tất định hoặc None, số lượt gọi model đã dùng).
 
-    Công cụ kệ ảnh chỉ chọn một lần; chọn nhầm thì mã khóa sai mãi.
+    Công cụ kệ ảnh hầu như luôn đúng nên tin lựa chọn đầu, không soi (phép soi có lúc bác oan cuốn đúng).
+    Khóa báo sai thì loại vị trí đó rồi soi từng vị trí còn lại.
     """
     state = ctx.get(SHELF_KEY)
     if not isinstance(state, dict):
         return None, 0
     used = 0
-    if state["settled"]:
-        # Ổ khóa báo lỗi ngay trên khung bánh số: mã tem đang dùng không đúng, loại vị trí đó và soi vị trí khác (một lần).
-        wheels = any(str(r.get("name") or "").startswith("Bánh số") for r in _refs(snapshot))
-        if not (wheels and snapshot.get("alerts")) or state.get("lock_failed"):
-            return None, 0
-        state["lock_failed"] = state["settled"]
-        state["rejected"].append(state["settled"])
-        state["settled"] = 0
     pos = _open_item(snapshot)
     rejected: list[int] = state["rejected"]
-    if pos is not None and pos not in rejected:
-        if not state.get("lock_failed"):
-            state["settled"] = pos  # ổ khóa chưa báo sai: giữ lựa chọn của công cụ kệ ảnh, không tốn lượt soi
+    lock_bad: list[int] = state.setdefault("lock_bad", [])
+    if state["settled"]:
+        # Cảnh báo cũ có thể còn trên trang khi mở lại khóa, nên chỉ tính khi nội dung cảnh báo (có tổ hợp vừa thử) đã đổi.
+        wheels = any(str(r.get("name") or "").startswith("Bánh số") for r in _refs(snapshot))
+        alert = " ".join(str(a) for a in snapshot.get("alerts") or [])
+        if not (wheels and alert) or alert == state.get("lock_alert"):
             return None, 0
-        matched, used = _matches(call_chat, state["request"])
-        if matched:
+        state["lock_alert"] = alert
+        lock_bad.append(state["settled"])
+        if state["settled"] not in rejected:
+            rejected.append(state["settled"])
+        state["settled"] = 0
+    elif pos is not None and pos not in rejected:
+        wrong = 0
+        if rejected:
+            wrong, used = _mismatches(call_chat, state["request"])
+        if not wrong:
             state["settled"] = pos
             return None, used
         rejected.append(pos)
+        state.setdefault("wrong", {})[pos] = wrong
     if not rejected:
         return None, used
 
@@ -215,16 +220,18 @@ def review_shelf_pick(
     if not slots:
         return None, used
     left = [k for k in sorted(slots) if k not in rejected]
-    if not left or len(rejected) > MAX_REJECTED:
-        # Loại hết hoặc đã soi đủ số cuốn cho phép: phép soi có thể sai, nên lấy cuốn đầu tiên ổ khóa CHƯA báo sai.
-        fallback = next((k for k in rejected if k != state.get("lock_failed")), rejected[0])
-        state["settled"] = fallback
-        left = [fallback]
+    if not left:
+        # Loại hết tức là phép soi có chỗ sai (vd. đỏ thẫm bị tả thành nâu): thử vị trí ít điểm trái nhất mà ổ khóa chưa bác.
+        wrongs = state.get("wrong", {})
+        left = sorted((k for k in rejected if k not in lock_bad), key=lambda k: wrongs.get(k, 0))
+        if not left:
+            return None, used
+        state["settled"] = left[0]
     return (_click(slots[left[0]], f"soi vật phẩm vị trí {left[0]}") if left[0] in slots else None), used
 
 
 def shelf_prompt(prompt: str, ctx: Mapping[str, Any]) -> str:
-    """Sau khi soi và đổi vị trí, thay SLOT cũ trong prompt để model không quay lại vật phẩm sai."""
+    """Sau khi đổi vị trí, thay SLOT cũ trong prompt để model không quay lại vật phẩm sai."""
     state = ctx.get(SHELF_KEY)
     pos = state.get("settled") if isinstance(state, Mapping) else None
     if not pos or not state["rejected"]:
