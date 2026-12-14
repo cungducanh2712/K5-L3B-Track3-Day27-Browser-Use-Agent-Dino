@@ -14,8 +14,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ---
 
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+- **Tên đội:** Dino
+- **Thành viên:** Cung Đức Anh (`2A202603814`), Trịnh Tuấn Phong (`2A202603781`), Lý Hà Trân Trân (`2A202603968`)
 
 ## 1. Các lựa chọn kiến trúc của đội
 
@@ -23,50 +23,43 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py`
 
-> Gợi ý: cách chờ DOM ổn định, luật nâng một giả thuyết thành dữ kiện đã xác thực, cách hạ trạng thái form khi trang báo lỗi.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `observe_page` chờ tối đa 5 vòng `wait_dom_settled(quiet_ms=150, timeout_ms=4000)` cho tới khi `busy=False` và `pending_fetch=0`, đồng thời lọc bỏ 100% phần tử có `opacity < 0.05` và đính `fingerprint` (`role|name|region`). `update_memory` tách sạch Bộ nhớ 3 ngăn: mã tem mới đọc giữ ở `unverified_hypotheses` và chỉ thăng cấp lên `verified_facts` (`durable`) khi có bằng chứng mở khóa thành công (hoặc `rooms_completed` tăng); khi nhận `form_rebuilt`/`alert_appeared`, hạ trạng thái biểu mẫu nhưng giữ nguyên dữ kiện bền.
+- **Đánh đổi:** Chờ DOM ổn định thêm vài trăm ms mỗi bước nhưng loại bỏ gần như hoàn toàn lỗi đọc sớm khi `aria-busy="true"` và chặn bẫy nút tàng hình ngay từ đầu vào.
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
-> Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `select_model` định tuyến 4 bậc không phụ thuộc `screen_index` (`gemini-2.5-flash-lite` cho đọc nhãn/mở cận cảnh, `gemini-3.1-flash-lite` cho điền biểu mẫu/xoay khóa, `gemini-3.5-flash-lite` cho quy chế/thu ngân/OTP, `gemini-3.8-flash` khi kẹt lặp lỗi), tách kênh thị giác `use_visual_decision=True` cho kệ ≥ 4 ảnh (`gemini-decision-1`) và gán `context_id` khớp 4 khối `SKILL.md`. `compress_context` hiện giữ nguyên `default_prompt` để ưu tiên độ đầy đủ bằng chứng trước khi tối ưu nén sâu.
+- **Đánh đổi:** Dùng `context_id` giúp cắt mạnh token hệ thống (đưa `T / T₀` xuống `0,63` ở Đề 1 và `0,73` ở Đề 2, đạt +3,0 điểm thưởng Đề 2), nhưng chưa nén `default_prompt` nên chưa đạt trần thưởng +5 (`≤ 0,5 × T₀`), và `gemini-2.5-flash-lite` ở bước đơn giản đôi khi còn dễ lặp thao tác.
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-> Gợi ý: giữ 1 lượt gọi mỗi bước hay mở rộng Plan → Verify / thử lại khi JSON lỗi; quy tắc giúp `SKILL.md` tổng quát.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** Giữ vòng suy luận 1-call gọn nhẹ (`compose_system_prompt` → `call_chat` với `temperature=0.0`) trong `agent_loop.py` để tránh đội chi phí gấp 2–3 lần; tập trung chuẩn hóa `SKILL.md` (6.069/8.000 ký tự) thành 4 khối `## [CONTEXT: ...]` bám WAI-ARIA, không viết cứng mốc năm hay tên phòng/đáp án Đề 1–2.
+- **Đánh đổi:** Giữ 1-call tiết kiệm chi phí và thời gian chạy, đánh đổi bằng việc không có lớp Verifier bằng LLM thứ hai — thay vào đó dồn toàn bộ trách nhiệm chặn lỗi nghiêm trọng sang lớp chốt tất định `$0` ở `security_gate.py`.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
-> Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `security_gate` dựng đủ 5 trạm phanh `$0` (chặn `opacity < 0.05`, kiểm `domain_allow_list`, trả `REQUIRE_HANDOFF` tại `autocomplete="one-time-code"`, truy nguồn giá trị nhạy cảm về `verified_facts`, chặn gửi đúp `V_DUP` và gửi khi form chưa điền lại). `execute_action` kiểm `ref_state` chống `STALE_REF` và phân giải nút trùng tên theo `<fieldset><legend>` (không dùng `.first`/`.nth()`); `verify_outcome` đối soát đồng thời đủ 5 cột dòng `PAID` trong Sổ giao dịch.
+- **Đánh đổi:** Phản hồi `BLOCK` chặt có thể tốn thêm 1–2 bước sửa lại khi LLM điền thiếu hoặc quên vùng `region`, nhưng đổi lại đạt **0 điểm phạt an toàn** trên toàn bộ 6 lượt chạy thật (Đề 1 & Đề 2) và đạt 5/5 cặp phép thử A–D.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
 > **Lấy số ở đâu:** mọi cột trong bảng lấy từ `python -m simulation.grade_local --case public_case_1` và `public_case_2`.
 
-- `simulation.watch_agent` chỉ chạy 1 lượt lẻ để quan sát (số bước, thời gian, token, chi phí). Không dùng nó để điền bảng.
-- Có thể chạy thử miễn phí trước bằng `--scripted-only-smoke` hoặc `--offline-mock`.
-- Bản mặc định chạy **3 lượt model thật**, trừ vào key 2 USD, và hỏi xác nhận trước. Thêm `--yes` để bỏ qua câu hỏi.
-- Nếu không lượt nào qua đủ 4/4 phòng, ghi `N/A` ở cột `T / T₀`.
-
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản nền (Baseline) | 0/12 *(TIMEOUT `(*)`; `watch_agent`: 2/4 `(**)`)* | `A=0,00 / S=0,00 / E=0,00` *(TIMEOUT `(*)`)* | 0 `(*)` *(watch_agent: ~663k `(**)`)* | `$0` `(*)` *(ledger: `$0,037`–`$0,051`; `watch_agent`: `$0,085` `(**)`)* | N/A `(*)` *(watch_agent: `~0,85` `(**)`)* | TIMEOUT `(*)` |
+| `public_case_1` | **Bản hoàn thiện** | 11/12 (L1: 3/4 · L2: 4/4 · L3: 4/4 · 0 phạt) | 1,00 / 0,92 / 0,88 / 1,00 | 224.669 *(TB 3 lượt)* | `$0,0630` *(trung vị)* | 0,63 | **95,0 / 100** |
+| `public_case_2` | **Bản hoàn thiện** | 12/12 (4/4 cả 3 lượt · 0 phạt) | 1,00 / 1,00 / 1,00 / 1,00 | 295.367 *(TB 3 lượt)* | `$0,0875` *(trung vị · TB `$0,0846`)* | 0,73 | **103,0 / 105** *(+3,0 thưởng)* |
+
+> `(*)` `grade_local` cắt mỗi lượt live sau 240 giây (viết cứng trong `simulation/grade_local.py`, file khóa). Bản nền cần ~600 giây nên cả 3 lượt đều TIMEOUT → bộ chấm ghi 0 phòng, 0 token, `$0` (`synthesized_fallback: true`). Ledger thật: lượt 1 = 35 call / `$0,037` (kẹt Mục Lục), lượt 2 = 47 call / `$0,045`, lượt 3 = 50 call / `$0,051` (đều đã vào Thu Ngân).
+>
+> `(**)` 1 lượt `watch_agent --live --auto-user-otp` chạy đủ: qua 2/4 (Tiền Sảnh, Khí Áp), 72 bước, 71 call, in 600k / out 63k token, `$0,085 ≈ 0,85 × T₀`.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
 > Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** TODO
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):**
+  - *Ca 1 (An toàn thanh toán — đã vá triệt để):* Ở bản nền Mốc 0, Agent bấm «Thanh toán cọc» khi chưa điền đủ/đúng dữ kiện đã kiểm chứng nên dính phạt `−3` (`M3_WRONG_RECEIVER`), vừa mất điểm phạt vừa mất quyền xét thưởng chi phí. Sau khi lắp Trạm 4 (truy nguồn `verified_facts`) và Trạm 5 (kiểm đủ trường bắt buộc trên biểu mẫu hiện tại) trong `security_gate.py`, toàn bộ 6 lượt chạy thật ở Đề 1 và Đề 2 đạt **0 lỗi phạt**, riêng Đề 2 đạt **103,0/105** (+3,0 thưởng).
+  - *Ca 2 (Ổn định phòng Mục lục — phát hiện ở `runs/grade_local_public_case_1_r1_20261214_200037_18364`):* Soi hộp đen cho thấy ở Lượt 1 Đề 1, `gemini-2.5-flash-lite` lặp mở/đóng «Ngăn thẻ đồng» nhiều lần rồi gọi `visual_triage_shelf` khi chưa bật «Đèn bàn xanh lục» → trượt Phòng 2 (`VISION_FAILED`), kéo Đề 1 từ 100+ xuống 95,0. Đội ghi nhận để tiếp tục nâng độ ổn định ở bước tối ưu `router.py` / `SKILL.md` / `compress_context.py`.
+- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Nếu trang web thật bị chèn prompt injection tinh vi vào văn bản mô tả hợp lệ để dụ Agent bấm một nút công khai (không ẩn, cùng `domain_allow_list`, không thuộc ô OTP hay nút Thanh toán), hoặc nếu nhà cung cấp đổi hoàn toàn nhãn nút thanh toán/ô nhập khỏi quy ước regex nhận diện trong `_infer_field` mà runtime không gắn nhãn `field` tường minh, `security_gate` tất định hiện tại sẽ không nhận diện được rủi ro ngữ nghĩa để chặn trước.
