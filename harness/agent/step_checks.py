@@ -9,7 +9,7 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
-_STAMP_RE = re.compile(r"^[A-Z]{2,4}-\d{2,3}$")
+_STAMP_RE = re.compile(r"^[A-Z]{2,4}-\d{2,3}(?![\w-])")  # nhãn có thể kèm mô tả: «LC-89 · Thơ»
 _AMOUNT_RE = re.compile(r"^\d[\d.,\s]*(?:đ|vnd)?$", re.I)
 _CLOSE_RE = re.compile(r"^Cất lại", re.I)
 _RETRY_RE = re.compile(r"\b(?:lại|chưa)\b", re.I)
@@ -152,7 +152,8 @@ def _ask(call_chat: Callable[..., Any], model: str, system_prompt: str, user_tex
             reasoning_effort="low", max_output_tokens=1000, temperature=0.0, send_image=send_image,
         )
     except Exception as exc:  # noqa: BLE001
-        if type(exc).__name__ != "LLMContentError":
+        # JSON hỏng hay mạng chập chờn thì bỏ qua lần soi này; hết ngân sách hoặc trần gọi để hạ tầng xử lý.
+        if type(exc).__name__ not in ("LLMContentError", "LLMInfraError"):
             raise
         return {}
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None

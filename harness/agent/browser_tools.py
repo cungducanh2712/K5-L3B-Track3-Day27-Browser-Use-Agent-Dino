@@ -291,13 +291,32 @@ def _expected_order(ctx: Mapping[str, Any], memory: Mapping[str, Any], trusted: 
     return out
 
 
+def _same_stamp(row_stamp: Any, expected: Any) -> bool:
+    """Mã tem trên Sổ khớp mã kỳ vọng; nhãn phương án có thể kèm mô tả («LC-89 · Thơ») nên so theo TRỌN mã."""
+    a, b = _norm(row_stamp), _norm(expected)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    start = long_.find(short)
+    while start != -1:
+        before = long_[start - 1] if start > 0 else " "
+        end = start + len(short)
+        after = long_[end] if end < len(long_) else " "
+        if not (before.isalnum() or before == "-") and not (after.isalnum() or after == "-"):
+            return True
+        start = long_.find(short, start + 1)
+    return False
+
+
 def _order_matches(row: Mapping[str, Any], exp: Mapping[str, str]) -> bool:
     if str(row.get("status") or "").strip().upper() != "PAID":
         return False
     # Khớp TRỌN mã phiếu (chặn bẫy tiền tố như SAMPLE-1020 vs SAMPLE-102).
     if _norm(row.get("order_ref")) != _norm(exp["order_ref"]):
         return False
-    if exp["stamp"] and _norm(row.get("stamp")) != _norm(exp["stamp"]):
+    if exp["stamp"] and not _same_stamp(row.get("stamp"), exp["stamp"]):
         return False
     if exp["receiver"] and _norm(row.get("receiver")) != _norm(exp["receiver"]):
         return False

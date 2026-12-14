@@ -12,8 +12,7 @@ from typing import Any, Mapping
 
 from harness.runtime.types import ModelRoute, RefItem, Snapshot, StepContext
 
-# Bậc model theo rủi ro của bước. Không dùng gemini-2.5-flash-lite dù rẻ nhất: đo được có lượt gọi chờ 50-104 giây,
-# đủ làm một phòng hết giờ.
+# Bậc model theo rủi ro của bước.
 MODEL_FORM = "gemini-3.1-flash-lite"      # mở đọc đồ vật, điền biểu mẫu đơn giản, ghép mã khóa
 MODEL_CAREFUL = "gemini-3.5-flash-lite"   # quy chế, thu ngân, cảnh báo, bàn giao OTP
 MODEL_RESCUE = "gemini-3.8-flash"         # gỡ kẹt khi lỗi lặp lại
@@ -184,6 +183,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     if context_id is None:
         return _route(MODEL_FORM, "low", 1500, None, "nhận diện khu vực", "chưa rõ khu vực nên nạp trọn SKILL.md")
 
+    # Không dùng bậc rẻ nhất (gemini-2.5-flash-lite): đo trên 147 lần gọi, trễ trung vị 4,9 s, có lần 97 s và lỗi
+    # mạng làm chết cả phòng; gemini-3.1-flash-lite trễ ~2,4 s. Máy chấm giới hạn ~300 s/phòng nên ưu tiên tốc độ.
     return _route(
         MODEL_FORM, "low", 1500, context_id,
         "mở và đọc đồ vật còn thiếu thông tin", "bước đọc nhãn, rủi ro thấp",

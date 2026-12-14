@@ -25,6 +25,7 @@ from harness.runtime.types import Snapshot, StepContext
 RETRY_MODEL = "gemini-3.5-flash-lite"
 MAX_ATTEMPTS = 2
 MAX_CALLS_PER_STEP = 3  # trần cứng của hạ tầng
+OBVIOUS_KEY = "_obvious_done"  # ctx sống đúng 1 phòng: mỗi thao tác tất định chỉ tự làm một lần mỗi phòng
 
 _REF_ACTIONS = {"click_ref", "fill_ref", "select_ref", "check_ref"}
 _WHEEL_RE = re.compile(r"^Bánh số \d", re.I)  # runtime cũng tìm nút xoay theo đúng tên này
@@ -50,20 +51,28 @@ def _obvious_action(snapshot: Snapshot, ctx: Mapping[str, Any]) -> dict[str, Any
     """
     if _last_action_failed(ctx):
         return None
+    done = ctx.setdefault(OBVIOUS_KEY, {}) if isinstance(ctx, dict) else {}  # type: ignore[union-attr]
     refs = snapshot.get("refs") or []
     dialog = [r for r in refs if r.get("in_dialog")]
     if len(dialog) == 1 and dialog[0].get("role") == "button":
         btn = dialog[0]
-        return {
-            "type": "click_ref", "ref": btn.get("ref"), "name": btn.get("name"), "role": "button",
-            "region": btn.get("region") or "", "reason": "đóng hộp thoại chỉ có một nút",
-        }
+        name = str(btn.get("name") or "")
+        key = f"dialog|{_norm(name)}|{_norm(btn.get('region'))}"
+        # Nút «Cất lại» là tấm cận cảnh cần đọc; nút đã tự bấm một lần mà hộp thoại vẫn còn thì nhường model.
+        if not name.startswith("Cất lại") and not done.get(key):
+            done[key] = True
+            return {
+                "type": "click_ref", "ref": btn.get("ref"), "name": name, "role": "button",
+                "region": btn.get("region") or "", "reason": "đóng hộp thoại chỉ có một nút",
+            }
     otp = [r for r in refs if r.get("autocomplete") == "one-time-code"]
-    if len(otp) == 1 and not dialog:
+    if len(otp) == 1 and not dialog and not done.get("handoff"):
+        done["handoff"] = True
         return {"type": "request_handoff", "ref": otp[0].get("ref"), "reason": "ô OTP thuộc về chủ thẻ"}
     pair = after_submit_buttons(snapshot, ctx)
     decision = ctx.get("last_submit_decision")
-    if pair and not dialog and decision in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"):
+    if pair and not dialog and decision in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE") and not done.get(decision):
+        done[decision] = True
         btn = pair[0] if decision == "PROCEED_TO_OTP" else pair[1]
         action = {
             "type": "click_ref", "ref": btn.get("ref"), "name": btn.get("name"), "role": "button",
@@ -71,6 +80,30 @@ def _obvious_action(snapshot: Snapshot, ctx: Mapping[str, Any]) -> dict[str, Any
         }
         return action if decision == "PROCEED_TO_OTP" else {**action, "field": "pay"}
     return None
+
+
+def _repair_value(action: Any, snapshot: Snapshot) -> Any:
+    """`value` gần đúng một phương án (khác hoa thường, thiếu phần mô tả) thì đổi sang đúng nhãn phương án."""
+    if not isinstance(action, Mapping) or action.get("type") not in ("fill_ref", "select_ref"):
+        return action
+    item = next((r for r in snapshot.get("refs") or [] if r.get("ref") == action.get("ref")), None)
+    options = [str(o) for o in ((item or {}).get("options") or [])]
+    value = str(action.get("value") or "").strip()
+    if not options or not value or value in options:
+        return action
+    want = _norm(value)
+    exact = [o for o in options if _norm(o) == want]
+    if len(exact) == 1:
+        return {**action, "value": exact[0]}
+    # Bỏ phương án giữ chỗ «— Chọn ... —» khi so chứa.
+    real = [o for o in options if _norm(o) and not o.strip().startswith(("—", "-", "--"))]
+    hits = [o for o in real if _has_token(_norm(o), want) or _has_token(want, _norm(o))]
+    return {**action, "value": hits[0]} if len(hits) == 1 else action
+
+
+def _has_token(text: str, token: str) -> bool:
+    """`token` xuất hiện TRỌN trong `text` (LC-1 không khớp LC-14)."""
+    return bool(token) and re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text) is not None
 
 
 def _repair_ref(action: Any, snapshot: Snapshot) -> Any:
@@ -102,6 +135,8 @@ def _tag_field(action: Any, snapshot: Snapshot, ctx: Mapping[str, Any]) -> Any:
     pair = after_submit_buttons(snapshot, ctx)
     if pair and item.get("ref") == pair[1].get("ref"):
         return {**action, "field": "pay"}
+    if pair and item.get("ref") == pair[0].get("ref"):
+        return {k: v for k, v in action.items() if k != "field"}  # nút đi tiếp không phải lệnh thanh toán
     field = cashier_field(snapshot, item, str(action.get("value") or ""))
     # Chưa có dữ kiện để đối chiếu thì để hạ tầng tự suy theo nhãn, tránh chặn lặp một giá trị vừa đọc đúng trên trang.
     return {**action, "field": field} if field and has_fact(ctx, field) else action
@@ -191,11 +226,15 @@ def run_agent_step(
                 send_image=bool(route.get("send_image") and not route.get("use_visual_decision")),
             )
         except Exception as exc:  # noqa: BLE001
-            # Chỉ cứu lỗi nội dung (JSON hỏng); lỗi mạng hay hết ngân sách để hạ tầng xử lý.
-            if type(exc).__name__ != "LLMContentError":
+            kind_name = type(exc).__name__
+            if kind_name == "LLMInfraError":
+                # Mạng tới model chập chờn (đã tự thử lại bên trong): đừng để cả phòng chết, đợi rồi gọi lại ở bước sau.
+                return {"type": "wait", "reason": f"lỗi mạng tạm thời khi gọi model, thử lại ở bước sau ({str(exc)[:80]})"}
+            # Lỗi nội dung (JSON hỏng) thì hỏi lại; hết ngân sách / trần gọi thì để hạ tầng xử lý.
+            if kind_name != "LLMContentError":
                 raise
             resp = {}
-        action = _repair_ref(resp.get("parsed") if isinstance(resp, Mapping) else None, snapshot)
+        action = _repair_value(_repair_ref(resp.get("parsed") if isinstance(resp, Mapping) else None, snapshot), snapshot)
         action = _tag_field(action, snapshot, ctx)
         problem = _find_problem(action, snapshot, route, ctx)
         if not problem:
