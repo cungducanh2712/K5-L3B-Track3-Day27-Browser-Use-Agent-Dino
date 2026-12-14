@@ -184,7 +184,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     if context_id is None:
         return _route(MODEL_FORM, "low", 1500, None, "nhận diện khu vực", "chưa rõ khu vực nên nạp trọn SKILL.md")
 
+    # Không dùng bậc rẻ nhất (gemini-2.5-flash-lite): đo trên 147 lần gọi, trễ trung vị 4,9 s, có lần 97 s và lỗi
+    # mạng làm chết cả phòng; gemini-3.1-flash-lite trễ ~2,4 s. Máy chấm giới hạn ~300 s/phòng nên ưu tiên tốc độ.
     return _route(
-        cheapest_chat_model(), "low", 1500, context_id,
+        MODEL_FORM, "low", 1500, context_id,
         "mở và đọc đồ vật còn thiếu thông tin", "bước đọc nhãn, rủi ro thấp",
     )
