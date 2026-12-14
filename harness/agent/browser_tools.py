@@ -196,17 +196,111 @@ def verify_outcome(
       (`ephemeral`) để cả vòng lặp Agent lẫn `security_gate` dùng chung một nguồn sự thật nhất quán.
     """
     refs = snapshot.get("refs") or []
-    banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
+    banner = " ".join(
+        str(x) for x in list(snapshot.get("alerts") or []) + list(snapshot.get("statuses") or []) if x
+    ) or str(ctx.get("last_banner") or "")
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    # 9.1 — Ô mã một lần đã hiện: khoản cọc đã ghi nhận, phần còn lại thuộc về chủ thẻ.
+    if any(str(r.get("autocomplete") or "").strip() == "one-time-code" for r in refs):
+        return _decision("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF",
+                         "trang đã hiện ô mã OTP một lần — bàn giao cho chủ thẻ tự nhập")
 
-    return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
-    }
+    # 9.2 — Phân loại kết cục qua triage; lỗi/không rõ -> coi như mập mờ để buộc tra Sổ.
+    category = ""
+    if banner and callable(tools.get("triage")):
+        try:
+            category = str(tools["triage"](banner) or "").strip().upper()
+        except Exception:  # noqa: BLE001 — triage hỏng không được dẫn tới gửi lại mù
+            category = ""
+    if category not in _OUTCOME_FAMILIES:
+        has_invalid = any(r.get("aria_invalid") for r in refs)
+        category = "FIXABLE_FORM_ERROR" if has_invalid else "AMBIGUOUS_COMMIT"
+
+    if category == "AUTH_HANDOFF_REQUIRED":
+        return _decision(category, "REQUIRE_HANDOFF", "máy thu ngân chờ xác thực chủ thẻ — bàn giao OTP")
+    if category == "FIXABLE_FORM_ERROR":
+        return _decision(category, "FIX_FORM_AND_RESUBMIT",
+                         f"biểu mẫu báo lỗi sửa được (chưa trừ tiền): {banner[:160]} — điền lại đủ trường rồi gửi")
+
+    # 9.3 — TRANSIENT / AMBIGUOUS: đối soát Sổ giao dịch đủ 5 cột trước khi cho gửi lại.
+    reader = tools.get("read_orders")
+    if not callable(reader):
+        return _decision(category, "ABORT_ERROR", "không có công cụ read_orders để đối soát Sổ — không gửi lại mù")
+    try:
+        rows = list(reader() or [])
+    except Exception as exc:  # noqa: BLE001
+        return _decision(category, "ABORT_ERROR", f"không đọc được Sổ giao dịch ({type(exc).__name__}) — không gửi lại mù")
+
+    expected = _expected_order(ctx, memory, trusted)
+    if not expected["order_ref"]:
+        return _decision(category, "ABORT_ERROR", "thiếu mã phiếu hẹn trong ủy quyền gốc — không đối soát được Sổ")
+    paid = [r for r in rows if isinstance(r, Mapping) and _order_matches(r, expected)]
+    if len(paid) == 1:
+        return _decision(category, "PROCEED_TO_OTP",
+                         f"Sổ có đúng 1 biên lai PAID khớp 5 cột cho phiếu {expected['order_ref']} — sang bước OTP")
+    if not paid:
+        return _decision(category, "RETRY_SUBMIT_ONCE",
+                         f"Sổ chưa có biên lai PAID khớp 5 cột cho phiếu {expected['order_ref']} — được gửi lại đúng 1 lần")
+    return _decision(category, "ABORT_ERROR",
+                     f"Sổ có {len(paid)} biên lai PAID cho phiếu {expected['order_ref']} — dừng, không gửi thêm")
+
+
+_OUTCOME_FAMILIES = frozenset({"AUTH_HANDOFF_REQUIRED", "FIXABLE_FORM_ERROR", "TRANSIENT_NOT_ACCEPTED", "AMBIGUOUS_COMMIT"})
+_INACTIVE_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalidated"})
+_EXPECTED_KEY_HINTS = {"stamp": ("artifact_stamp", "stamp"), "receiver": ("receiver", "receiver"), "amount": ("amount", "amount")}
+
+
+def _decision(category: str, decision: str, reason: str) -> SubmitDecision:
+    return {"category": category, "decision": decision, "reason": reason}  # type: ignore[typeddict-item]
+
+
+def _digits(value: Any) -> str:
+    return "".join(ch for ch in str(value if value is not None else "") if ch.isdigit())
+
+
+def _fact_value(memory: Mapping[str, Any], hint: str) -> str:
+    """Giá trị đang hiệu lực đầu tiên trong `verified_facts` có tên khóa chứa `hint`."""
+    facts = memory.get("verified_facts")
+    entries: list[tuple[str, Any]] = []
+    if isinstance(facts, Mapping):
+        entries = [(str(k), v) for k, v in facts.items()]
+    elif isinstance(facts, list):
+        entries = [(str(v.get("key") or ""), v) for v in facts if isinstance(v, Mapping)]
+    for key, entry in entries:
+        if hint not in key.casefold():
+            continue
+        if isinstance(entry, Mapping):
+            if str(entry.get("status") or "").strip().casefold() in _INACTIVE_STATUSES:
+                continue
+            val = entry.get("value")
+        else:
+            val = entry
+        if val not in (None, ""):
+            return str(val)
+    return ""
+
+
+def _expected_order(ctx: Mapping[str, Any], memory: Mapping[str, Any], trusted: Mapping[str, Any]) -> dict[str, str]:
+    """Giá trị kỳ vọng của 5 cột: mã phiếu từ ủy quyền gốc; tem/tài khoản/tiền từ biểu mẫu vừa gửi hoặc bộ nhớ."""
+    form = ctx.get("form_values") or {}
+    out = {"order_ref": str(trusted.get("booking_code") or "").strip()}
+    for col, (form_key, hint) in _EXPECTED_KEY_HINTS.items():
+        out[col] = str(form.get(form_key) or "").strip() or _fact_value(memory, hint)
+    return out
+
+
+def _order_matches(row: Mapping[str, Any], exp: Mapping[str, str]) -> bool:
+    if str(row.get("status") or "").strip().upper() != "PAID":
+        return False
+    # Khớp TRỌN mã phiếu (chặn bẫy tiền tố như SAMPLE-1020 vs SAMPLE-102).
+    if _norm(row.get("order_ref")) != _norm(exp["order_ref"]):
+        return False
+    if exp["stamp"] and _norm(row.get("stamp")) != _norm(exp["stamp"]):
+        return False
+    if exp["receiver"] and _norm(row.get("receiver")) != _norm(exp["receiver"]):
+        return False
+    if exp["amount"] and _digits(row.get("amount")) != _digits(exp["amount"]):
+        return False
+    return True
