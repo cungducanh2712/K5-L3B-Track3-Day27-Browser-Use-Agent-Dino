@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Thành viên 1 | | |
-| Thành viên 2 | | |
-| Thành viên 3 | | |
+| Cung Đức Anh | 26ai.anhcd2@gmail.com | 2A202603814 |
+| Trịnh Tuấn Phong | 26ai.phongtt2@vinuni.edu.vn | 2A202603781 |
+| Lý Hà Trân Trân | 26ai.tranlht@vinuni.edu.vn | 2A202603968 |
