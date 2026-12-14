@@ -167,8 +167,12 @@ def run_agent_step(
                 send_image=bool(route.get("send_image") and not route.get("use_visual_decision")),
             )
         except Exception as exc:  # noqa: BLE001
-            # Chỉ cứu lỗi nội dung (JSON hỏng); lỗi mạng hay hết ngân sách để hạ tầng xử lý.
-            if type(exc).__name__ != "LLMContentError":
+            kind_name = type(exc).__name__
+            if kind_name == "LLMInfraError":
+                # Mạng tới model chập chờn (đã tự thử lại bên trong): đừng để cả phòng chết, đợi rồi gọi lại ở bước sau.
+                return {"type": "wait", "reason": f"lỗi mạng tạm thời khi gọi model, thử lại ở bước sau ({str(exc)[:80]})"}
+            # Lỗi nội dung (JSON hỏng) thì hỏi lại; hết ngân sách / trần gọi thì để hạ tầng xử lý.
+            if kind_name != "LLMContentError":
                 raise
             resp = {}
         action = _repair_value(_repair_ref(resp.get("parsed") if isinstance(resp, Mapping) else None, snapshot), snapshot)
