@@ -18,6 +18,9 @@ _FORM_FIELDS = ("artifact_stamp", "receiver", "amount", "wallet_source", "return
 _FACT_HINT = {"artifact_stamp": "stamp", "receiver": "receiver", "amount": "amount"}
 
 SHELF_KEY = "shelf_check"  # ctx sống đúng 1 phòng nên kết quả soi ảnh tự hết hạn
+# Mỗi lần soi tốn 2 lượt gọi và vài bước; soi đã hay loại nhầm (public_case_2 loại cả 6 cuốn) nên chỉ soi tối đa
+# 2 cuốn rồi quay về lựa chọn của công cụ kệ ảnh, tránh ăn hết thời gian phòng Mục Lục.
+MAX_REJECTED = 2
 DESCRIBE_MODEL, COMPARE_MODEL = "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"
 DESCRIBE_PROMPT = (
     "Ảnh chụp màn hình có một khung đang mở, bên trong bên trái là ảnh cận cảnh lớn của MỘT vật phẩm, có thể bị một bảng chữ che một góc. "
@@ -209,8 +212,8 @@ def review_shelf_pick(
     if not slots:
         return None, used
     left = [k for k in sorted(slots) if k not in rejected]
-    if not left:
-        # Loại hết tức là phép soi sai: quay về lựa chọn ban đầu của công cụ kệ ảnh.
+    if not left or len(rejected) >= MAX_REJECTED:
+        # Loại hết hoặc đã soi đủ số cuốn cho phép: phép soi có thể sai, quay về lựa chọn ban đầu của công cụ kệ ảnh.
         state["settled"] = rejected[0]
         left = [rejected[0]]
     return (_click(slots[left[0]], f"soi vật phẩm vị trí {left[0]}") if left[0] in slots else None), used
