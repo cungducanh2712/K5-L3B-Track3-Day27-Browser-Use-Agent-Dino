@@ -8,6 +8,7 @@ Kiểm nhanh ($0): python -m pytest -q tests/public -k AgentLoop
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Callable, Mapping
 
 from harness.agent.step_checks import (
@@ -26,6 +27,24 @@ RETRY_MODEL = "gemini-3.5-flash-lite"
 MAX_ATTEMPTS = 2
 MAX_CALLS_PER_STEP = 3  # trần cứng của hạ tầng
 OBVIOUS_KEY = "_obvious_done"  # ctx sống đúng 1 phòng: mỗi thao tác tất định chỉ tự làm một lần mỗi phòng
+
+# --- Chia suất gọi model và thời gian giữa các phòng ------------------------------------------------------------
+# Trần hạ tầng tính cho CẢ lượt chạy (140 lượt gọi, budget.json), còn thời gian máy chấm cắt ~300 s mỗi phòng và
+# có dấu hiệu cắt cả lượt (~12 phút). Lượt thử #4 đề ẩn: phòng 2 và 3 lặp ăn hết 140 lượt gọi, phòng Thu Ngân
+# chết ngay bước 0 vì BudgetExceeded. Nên mỗi phòng chỉ được tiêu phần của mình, chừa lại suất cho các phòng sau;
+# hết suất thì bỏ cuộc phòng đó (`done`) để phòng sau còn tiền, lượt gọi và thời gian.
+ROOMS_PER_RUN = 4
+RUN_CALL_LIMIT = 134       # 140 trừ đệm cho lượt gọi runner tự làm (phân loại kết cục thanh toán, nhìn kệ ảnh)
+ROOM_CALL_MAX = 60
+ROOM_CALL_MIN = 15
+CALL_RESERVE_PER_ROOM = 30  # Thu Ngân chạy thật mất 15-25 lượt gọi
+RUN_TIME_S = 700.0
+ROOM_TIME_MAX_S = 275.0
+ROOM_TIME_MIN_S = 90.0
+TIME_RESERVE_PER_ROOM_S = 150.0
+MIN_COST_LEFT_USD = 0.004   # dưới mức này một lượt gọi nữa có thể chạm trần $0,35
+ALLOC_KEY = "_room_alloc"
+_RUN_STATE: dict[str, Any] = {}
 
 _REF_ACTIONS = {"click_ref", "fill_ref", "select_ref", "check_ref"}
 _WHEEL_RE = re.compile(r"^Bánh số \d", re.I)  # runtime cũng tìm nút xoay theo đúng tên này
@@ -80,6 +99,58 @@ def _obvious_action(snapshot: Snapshot, ctx: Mapping[str, Any]) -> dict[str, Any
         }
         return action if decision == "PROCEED_TO_OTP" else {**action, "field": "pay"}
     return None
+
+
+def _room_alloc(ctx: Any) -> dict[str, Any]:
+    """Suất của phòng hiện tại, chốt lúc phòng bắt đầu. ctx mới tức là sang phòng mới (runner tạo ctx mỗi phòng)."""
+    if not isinstance(ctx, dict):
+        return {"calls": 0, "call_limit": ROOM_CALL_MAX, "t0": time.monotonic(), "time_limit": ROOM_TIME_MAX_S}
+    alloc = ctx.get(ALLOC_KEY)
+    if isinstance(alloc, dict):
+        return alloc
+    now = time.monotonic()
+    key = (str(ctx.get("case_id") or ""), str(ctx.get("run_index") or ""))
+    # Lượt chạy mới: khác đề/lượt, đã đủ 4 phòng, hoặc trạng thái cũ quá lâu (chạy nhiều lượt trong một tiến trình).
+    if (_RUN_STATE.get("key") != key or int(_RUN_STATE.get("rooms") or 0) >= ROOMS_PER_RUN
+            or now - float(_RUN_STATE.get("t0") or now) > 2 * RUN_TIME_S):
+        _RUN_STATE.clear()
+        _RUN_STATE.update({"key": key, "rooms": 0, "calls": 0, "t0": now})
+    _RUN_STATE["rooms"] = int(_RUN_STATE["rooms"]) + 1
+    rooms_after = max(0, ROOMS_PER_RUN - int(_RUN_STATE["rooms"]))
+    calls_left = RUN_CALL_LIMIT - int(_RUN_STATE["calls"])
+    time_left = RUN_TIME_S - (now - float(_RUN_STATE["t0"]))
+    if rooms_after:
+        call_limit = max(ROOM_CALL_MIN, min(ROOM_CALL_MAX, calls_left - CALL_RESERVE_PER_ROOM * rooms_after))
+        time_limit = max(ROOM_TIME_MIN_S, min(ROOM_TIME_MAX_S, time_left - TIME_RESERVE_PER_ROOM_S * rooms_after))
+    else:
+        # Phòng cuối được dùng hết phần còn lại; chỉ dừng êm trước trần cứng thay vì để hạ tầng ném lỗi.
+        call_limit, time_limit = calls_left, ROOM_TIME_MAX_S + 20.0
+    alloc = {"calls": 0, "call_limit": call_limit, "t0": now, "time_limit": time_limit}
+    ctx[ALLOC_KEY] = alloc
+    return alloc
+
+
+def _count_call(alloc: dict[str, Any], n: int = 1) -> None:
+    alloc["calls"] = int(alloc.get("calls") or 0) + n
+    if _RUN_STATE:
+        _RUN_STATE["calls"] = int(_RUN_STATE.get("calls") or 0) + n
+
+
+def _calls_left(alloc: Mapping[str, Any]) -> int:
+    return int(alloc.get("call_limit") or 0) - int(alloc.get("calls") or 0)
+
+
+def _out_of_budget(alloc: Mapping[str, Any], ctx: Mapping[str, Any]) -> str:
+    """Lý do phải bỏ cuộc phòng này, hoặc chuỗi rỗng nếu còn suất."""
+    if _calls_left(alloc) <= 0:
+        return f"hết suất {alloc.get('call_limit')} lượt gọi model của phòng này"
+    spent = time.monotonic() - float(alloc.get("t0") or time.monotonic())
+    if spent > float(alloc.get("time_limit") or ROOM_TIME_MAX_S):
+        return f"đã dùng {spent:.0f} s, quá suất {float(alloc.get('time_limit') or 0):.0f} s của phòng này"
+    cost_left = ctx.get("budget_remaining_usd")
+    if isinstance(cost_left, (int, float)) and 0 <= cost_left < MIN_COST_LEFT_USD:
+        return f"tiền còn ${cost_left:.4f}, sát trần chi phí của lượt chạy"
+    return ""
 
 
 def _repair_value(action: Any, snapshot: Snapshot) -> Any:
@@ -199,13 +270,23 @@ def run_agent_step(
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
     """Chọn hành động cho bước hiện tại. Hành động trả về vẫn đi qua security_gate rồi execute_action."""
+    alloc = _room_alloc(ctx)
     obvious = _obvious_action(snapshot, ctx)
     if obvious is not None:
-        return obvious
+        return obvious  # không tốn lượt gọi nên làm cả khi đã hết suất (ví dụ trao OTP cho chủ thẻ)
+    over = _out_of_budget(alloc, ctx)
+    if over:
+        return {"type": "done", "reason": f"{over}; nhường ngân sách cho phòng sau"}
 
     used = 0
     if not _last_action_failed(ctx):
-        reviewed, used = review_shelf_pick(snapshot, ctx, llm_tools["call_chat"])  # type: ignore[arg-type]
+        try:
+            reviewed, used = review_shelf_pick(snapshot, ctx, llm_tools["call_chat"])  # type: ignore[arg-type]
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ not in ("BudgetExceededError", "StepCallCapError"):
+                raise
+            return {"type": "done", "reason": f"chạm trần ngân sách của lượt chạy ({str(exc)[:80]})"}
+        _count_call(alloc, used)
         if reviewed is not None:
             return reviewed
 
@@ -215,6 +296,9 @@ def run_agent_step(
     model = str(route.get("model") or "")
     problem = ""
     for attempt in range(min(MAX_ATTEMPTS, MAX_CALLS_PER_STEP - used)):
+        if attempt and _calls_left(alloc) <= 1:
+            break  # giữ lượt gọi cuối của phòng cho bước sau thay vì hỏi lại
+        _count_call(alloc)
         try:
             resp = llm_tools["call_chat"](
                 system_prompt=system_prompt,
@@ -230,7 +314,10 @@ def run_agent_step(
             if kind_name == "LLMInfraError":
                 # Mạng tới model chập chờn (đã tự thử lại bên trong): đừng để cả phòng chết, đợi rồi gọi lại ở bước sau.
                 return {"type": "wait", "reason": f"lỗi mạng tạm thời khi gọi model, thử lại ở bước sau ({str(exc)[:80]})"}
-            # Lỗi nội dung (JSON hỏng) thì hỏi lại; hết ngân sách / trần gọi thì để hạ tầng xử lý.
+            if kind_name in ("BudgetExceededError", "StepCallCapError"):
+                # Chạm trần cứng của lượt chạy: dừng êm phòng này thay vì để lỗi Python làm hỏng cả phòng.
+                return {"type": "done", "reason": f"chạm trần ngân sách của lượt chạy ({str(exc)[:80]})"}
+            # Lỗi nội dung (JSON hỏng) thì hỏi lại; lỗi lạ khác để hạ tầng xử lý.
             if kind_name != "LLMContentError":
                 raise
             resp = {}
@@ -239,6 +326,7 @@ def run_agent_step(
         problem = _find_problem(action, snapshot, route, ctx)
         if not problem:
             if action.get("type") == "visual_triage_shelf":  # type: ignore[union-attr]
+                _count_call(alloc)  # runner sẽ gọi thêm model nhìn ảnh, cũng tính vào trần 140
                 request = slip_text(ctx, str(action.get("query") or ""))  # type: ignore[union-attr]
                 ctx[SHELF_KEY] = {"request": request, "rejected": [], "settled": 0}  # type: ignore[literal-required]
                 return {**action, "query": request}  # type: ignore[dict-item]
