@@ -1,14 +1,89 @@
 """Mô-đun [8] — Thực thi trình duyệt an toàn & đối soát kết cục Sổ giao dịch 5 cột (`harness/agent/browser_tools.py`)."""
 from __future__ import annotations
 
+import unicodedata
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
 
+# Thời gian tối đa (ms) cho một thao tác Playwright: đủ cho trang chậm, nhưng không để một ref hỏng giữ cả bước.
+ACTION_TIMEOUT_MS = 3000
+
+# Loại hành động nào cần phần tử dạng nào. Kiểm trước để báo lỗi rõ ngay, thay vì chờ Playwright hết hạn.
+_REF_ACTIONS = ("click_ref", "fill_ref", "select_ref", "check_ref")
+
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
     return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
+
+
+def _norm(text: Any) -> str:
+    """Chuẩn hóa chuỗi để so nhãn: NFC, gộp khoảng trắng, không phân biệt hoa/thường."""
+    return " ".join(unicodedata.normalize("NFC", str(text or "")).split()).casefold()
+
+
+def _fail(code: str, detail: str) -> ExecuteResult:
+    # need_reobserve luôn True: runner kết thúc cả phòng nếu lỗi mà need_reobserve=False.
+    return {"ok": False, "error_code": code, "need_reobserve": True, "detail": detail}  # type: ignore[typeddict-item]
+
+
+def _pick_by_region(candidates: list[RefItem], region: str) -> list[RefItem]:
+    """Lọc ứng viên theo vùng chứa (<legend> / tên section): khớp trọn trước, rồi mới tới khớp một phần."""
+    want = _norm(region)
+    if not want:
+        return []
+    exact = [r for r in candidates if _norm(r.get("region")) == want]
+    if exact:
+        return exact
+    return [r for r in candidates if want in _norm(r.get("region")) or _norm(r.get("region")) in want]
+
+
+def _resolve_target(snapshot: Snapshot, action: Action) -> tuple[RefItem | None, ExecuteResult | None]:
+    """Tìm đúng một phần tử đích theo ngữ nghĩa (role, name, region). Không bao giờ chọn bừa phần tử đầu/cuối."""
+    refs = list(snapshot.get("refs") or [])
+    ref = str(action.get("ref") or "")
+    region = str(action.get("region") or "")
+    item = _find_ref(snapshot, ref)
+
+    if item is None:
+        # Model ghi sai/thiếu ref: chỉ cứu khi (role, name, region) chỉ ra đúng một phần tử.
+        name, role = _norm(action.get("name")), _norm(action.get("role"))
+        if not name:
+            return None, _fail("NOT_FOUND", f"ref {ref or '(trống)'} không có trong snapshot hiện tại — quan sát lại")
+        pool = [r for r in refs if _norm(r.get("name")) == name and (not role or _norm(r.get("role")) == role)]
+        if len(pool) > 1:
+            pool = _pick_by_region(pool, region)
+        if len(pool) != 1:
+            return None, _fail("NOT_FOUND", f"ref {ref or '(trống)'} không có trong snapshot; «{action.get('name')}» khớp {len(pool)} phần tử — quan sát lại")
+        return pool[0], None
+
+    # Nút/ô trùng (role, name): bắt buộc phân giải theo vùng chứa mà model chỉ định.
+    same = [r for r in refs if _norm(r.get("role")) == _norm(item.get("role")) and _norm(r.get("name")) == _norm(item.get("name"))]
+    if len(same) >= 2:
+        regions = [str(r.get("region") or "") for r in same]
+        matched = _pick_by_region(same, region)
+        if len(matched) != 1:
+            why = "thiếu region" if not region else f"region «{region}» khớp {len(matched)} phần tử"
+            return None, _fail(
+                "AMBIGUOUS_TARGET",
+                f"{len(same)} phần tử «{item.get('name')}» ({item.get('role')}) trùng tên, {why}; "
+                f"chỉ rõ region trong {regions}",
+            )
+        item = matched[0]
+    return item, None
+
+
+def _kind_mismatch(act_type: str, item: RefItem) -> str:
+    """Trả lý do nếu loại hành động không hợp với loại phần tử (vd. select_ref vào một nút)."""
+    role, tag = _norm(item.get("role")), _norm(item.get("tag"))
+    if act_type == "select_ref" and tag != "select" and role != "combobox":
+        return "select_ref chỉ dùng cho ô chọn (combobox/<select>)"
+    if act_type == "fill_ref" and (tag not in ("input", "textarea") or role in ("checkbox", "radio", "button")):
+        return "fill_ref chỉ dùng cho ô nhập chữ (textbox)"
+    if act_type == "check_ref" and role not in ("checkbox", "radio"):
+        return "check_ref chỉ dùng cho checkbox/radio"
+    return ""
 
 
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
@@ -35,44 +110,59 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
       Chiến lược đặt timeout thao tác Playwright và cách báo lỗi `detail` rõ ràng để vòng lặp Agent
       hiểu ngay cần quan sát lại vùng nào thay vì thử lặp cùng một `ref` đã cũ.
     """
-    act_type = action.get("type")
+    act_type = str(action.get("type") or "")
     if act_type == "navigate":
-        page.goto(str(action.get("url", "")), wait_until="load")
+        # Biên giới tên miền đã được security_gate kiểm trước khi tới đây.
+        try:
+            page.goto(str(action.get("url", "")), wait_until="load")
+        except Exception as e:  # noqa: BLE001
+            return _fail("EXEC_ERROR", f"điều hướng lỗi: {str(e).splitlines()[0][:140]}")
         return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "đã điều hướng"}
+    if act_type not in _REF_ACTIONS:
+        return _fail("EXEC_ERROR", f"execute_action không xử lý loại hành động «{act_type}»")
 
-    ref = str(action.get("ref") or "")
-    item = _find_ref(snapshot, ref)
+    # 1) Phân giải đích theo ngữ nghĩa: NOT_FOUND / AMBIGUOUS_TARGET (không dùng .first/.last/.nth).
+    item, err = _resolve_target(snapshot, action)
+    if err is not None or item is None:
+        return err or _fail("NOT_FOUND", "không xác định được phần tử đích")
+    ref = str(item.get("ref") or "")
+    label = f"«{item.get('name')}» [{item.get('region')}]"
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    mismatch = _kind_mismatch(act_type, item)
+    if mismatch:
+        return _fail("EXEC_ERROR", f"{mismatch}; {label} là {item.get('role')}")
+
+    # 2) Chống STALE_REF: node phải còn trong DOM và vân tay role|name|region không đổi kể từ lúc quan sát.
+    try:
+        st = ref_state(page, ref) or {}
+    except Exception as e:  # noqa: BLE001 — trang đang điều hướng / dựng lại
+        return _fail("STALE_REF", f"không đọc được trạng thái {ref} ({type(e).__name__}) — quan sát lại")
+    if not st.get("connected"):
+        return _fail("STALE_REF", f"{label} ({ref}) đã rời DOM sau khi trang dựng lại — quan sát lại")
+    expected_fp = str(item.get("fingerprint") or "")
+    if expected_fp and st.get("fingerprint") != expected_fp:
+        return _fail("STALE_REF", f"{label} ({ref}) đã đổi vân tay: «{st.get('fingerprint')}» ≠ «{expected_fp}» — quan sát lại")
 
     el = ref_handle(page, ref)
     if el is None:
-        return {
-            "ok": False,
-            "error_code": "STALE_REF",
-            "need_reobserve": True,
-            "detail": f"ref {ref} không còn trên trang",
-        }
+        return _fail("STALE_REF", f"{label} ({ref}) không còn trên trang — quan sát lại")
+
+    # 3) Thực thi đúng node đã quan sát.
+    value = str(action.get("value", ""))
     try:
         if act_type == "fill_ref":
-            el.fill(str(action.get("value", "")), timeout=3000)
+            el.fill(value, timeout=ACTION_TIMEOUT_MS)
         elif act_type == "select_ref":
-            el.select_option(label=str(action.get("value", "")), timeout=3000)
+            el.select_option(label=value, timeout=ACTION_TIMEOUT_MS)
         elif act_type == "check_ref":
-            el.check(timeout=3000)
+            el.check(timeout=ACTION_TIMEOUT_MS)
         else:
-            el.click(timeout=3000)
+            el.click(timeout=ACTION_TIMEOUT_MS)
     except Exception as e:  # noqa: BLE001
-        return {
-            "ok": False,
-            "error_code": "EXEC_ERROR",
-            "need_reobserve": True,
-            "detail": str(e).splitlines()[0][:160],
-        }
-    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "đã thực thi"}
+        return _fail("EXEC_ERROR", f"{act_type} {label} lỗi: {str(e).splitlines()[0][:140]}")
+
+    retarget = "" if ref == str(action.get("ref") or "") else f" (đã phân giải theo region sang {ref})"
+    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": f"đã thực thi{retarget}" if retarget else "đã thực thi"}
 
 
 def verify_outcome(
