@@ -10,11 +10,10 @@ import re
 import unicodedata
 from typing import Any, Mapping
 
-from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, RefItem, Snapshot, StepContext
 
-# Bậc model theo rủi ro của bước. Bậc rẻ nhất lấy từ cheapest_chat_model().
-MODEL_FORM = "gemini-3.1-flash-lite"      # điền biểu mẫu đơn giản, ghép mã khóa
+# Bậc model theo rủi ro của bước.
+MODEL_FORM = "gemini-3.1-flash-lite"      # mở đọc đồ vật, điền biểu mẫu đơn giản, ghép mã khóa
 MODEL_CAREFUL = "gemini-3.5-flash-lite"   # quy chế, thu ngân, cảnh báo, bàn giao OTP
 MODEL_RESCUE = "gemini-3.8-flash"         # gỡ kẹt khi lỗi lặp lại
 

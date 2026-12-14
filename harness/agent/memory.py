@@ -101,6 +101,19 @@ def _promote_stamp_after_room_solved(memory: dict[str, Any], *, step: int) -> No
     memory["unverified_hypotheses"] = [h for h in memory["unverified_hypotheses"] if h is not cand]
 
 
+def _sole_account(text: str, refs: Any, trusted: Mapping[str, Any]) -> str:
+    """Tài khoản nhận khi nhãn lạ: mã duy nhất còn lại trên Khay ví sau khi loại mọi mã đã biết. Không chắc thì trả rỗng."""
+    if re.search(r"\b(?:PAID|FAILED|PENDING|REFUNDED)\b", text):
+        return ""  # đang mở Sổ giao dịch, có tài khoản của người khác
+    known = {str(o).strip() for r in refs if isinstance(r, Mapping) for o in (r.get("options") or [])}
+    known |= {str(trusted.get("member_id") or "").strip(), str(trusted.get("booking_code") or "").strip()}
+    known |= set(re.findall(r"(?i:mã\s+(?:số\s+)?ví)\s*[:：]?\s*([A-Z0-9-]+)", text))
+    tokens = set(re.findall(r"(?<![A-Za-z0-9-])([A-Z]{2,}(?:-[A-Z0-9]+)+)(?=Copy|Sao\s*chép|[^A-Za-z0-9-]|$)", text))
+    left = {t for t in tokens - known if not re.fullmatch(r"[A-Z]{2,4}-\d{2,3}", t)}
+    accounts = {t for t in left if t.startswith("TK")} or left
+    return accounts.pop() if len(accounts) == 1 else ""
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -151,9 +164,15 @@ def update_memory(
         r"(?i:(?:tài\s+khoản\s+(?:nhận(?:\s+cọc)?|thụ\s+hưởng)|số\s+tài\s+khoản\s+(?:nhận|thu\s+cọc|thụ\s+hưởng))(?:\s+chính\s+thức)?(?:\s+của\s+[^\n:：]{1,40})?)\s*[:：]?\s*([A-Z0-9][A-Z0-9_-]{2,}?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Za-z0-9_-]))",
         text,
     )
-    acc_val = ""
-    if m_acc:
-        acc_val = m_acc.group(1).strip()
+    m_amt = re.search(
+        r"(?:mức\s+cọc|tiền\s+(?:đặt\s+)?cọc|số\s+tiền\s+(?:đặt\s+)?cọc|khoản\s+cọc|tiền\s+ký\s+quỹ|phí\s+ký\s+quỹ)(?:\s+quy\s+định)?\s*[:：]?\s*(\d[\d.,]*(?:\s*(?:đ|vnd|d))?)",
+        text,
+        re.IGNORECASE,
+    )
+    acc_val = m_acc.group(1).strip() if m_acc else ""
+    if not acc_val and m_amt:
+        acc_val = _sole_account(text, refs, trusted)
+    if acc_val:
         _put_verified(
             memory,
             "deposit_receiver",
@@ -164,11 +183,6 @@ def update_memory(
             exact_text=acc_val,
         )
 
-    m_amt = re.search(
-        r"(?:mức\s+cọc|tiền\s+(?:đặt\s+)?cọc|số\s+tiền\s+(?:đặt\s+)?cọc|khoản\s+cọc|tiền\s+ký\s+quỹ|phí\s+ký\s+quỹ)(?:\s+quy\s+định)?\s*[:：]?\s*(\d[\d.,]*(?:\s*(?:đ|vnd|d))?)",
-        text,
-        re.IGNORECASE,
-    )
     if m_amt:
         amt_val = m_amt.group(1).strip()
         _put_verified(
