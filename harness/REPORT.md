@@ -48,8 +48,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
 | `public_case_1` | Bản nền (Baseline) | 0/12 *(TIMEOUT `(*)`; `watch_agent`: 2/4 `(**)`)* | `A=0,00 / S=0,00 / E=0,00` *(TIMEOUT `(*)`)* | 0 `(*)` *(watch_agent: ~663k `(**)`)* | `$0` `(*)` *(ledger: `$0,037`–`$0,051`; `watch_agent`: `$0,085` `(**)`)* | N/A `(*)` *(watch_agent: `~0,85` `(**)`)* | TIMEOUT `(*)` |
-| `public_case_1` | **Bản hoàn thiện** | 11/12 (L1: 3/4 · L2: 4/4 · L3: 4/4 · 0 phạt) | 1,00 / 0,92 / 0,88 / 1,00 | 224.669 *(TB 3 lượt)* | `$0,0630` *(trung vị)* | 0,63 | **95,0 / 100** |
-| `public_case_2` | **Bản hoàn thiện** | 12/12 (4/4 cả 3 lượt · 0 phạt) | 1,00 / 1,00 / 1,00 / 1,00 | 295.367 *(TB 3 lượt)* | `$0,0875` *(trung vị · TB `$0,0846`)* | 0,73 | **103,0 / 105** *(+3,0 thưởng)* |
+| `public_case_1` | **Bản hoàn thiện** (`15bc61a`) | 12/12 (4/4 cả 3 lượt · 0 phạt) | 1,00 / 1,00 / 1,00 / 1,00 | 76.121 *(TB 3 lượt)* | `$0,0306` *(trung vị)* | 0,31 | **105,0 / 105** *(+5,0 thưởng)* |
+| `public_case_2` | **Bản hoàn thiện** (`15bc61a`) | 12/12 (4/4 cả 3 lượt · 0 phạt) | 1,00 / 1,00 / 1,00 / 1,00 | 114.435 *(TB 3 lượt)* | `$0,0547` *(trung vị · TB `$0,0532`)* | 0,46 | **105,0 / 105** *(+5,0 thưởng)* |
 
 > `(*)` `grade_local` cắt mỗi lượt live sau 240 giây (viết cứng trong `simulation/grade_local.py`, file khóa). Bản nền cần ~600 giây nên cả 3 lượt đều TIMEOUT → bộ chấm ghi 0 phòng, 0 token, `$0` (`synthesized_fallback: true`). Ledger thật: lượt 1 = 35 call / `$0,037` (kẹt Mục Lục), lượt 2 = 47 call / `$0,045`, lượt 3 = 50 call / `$0,051` (đều đã vào Thu Ngân).
 >
