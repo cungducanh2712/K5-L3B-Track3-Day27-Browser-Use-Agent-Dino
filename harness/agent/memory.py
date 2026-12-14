@@ -71,6 +71,36 @@ def _put_verified(
     }
 
 
+def _rooms_completed_count(memory: Mapping[str, Any]) -> int:
+    """Số phòng hạ tầng đã xác nhận qua (bản ghi khách quan, code của đội không sửa được)."""
+    prog = memory.get("progress_log")
+    return len(prog.get("rooms_completed") or []) if isinstance(prog, Mapping) else 0
+
+
+def _promote_stamp_after_room_solved(memory: dict[str, Any], *, step: int) -> None:
+    """Mở đúng khóa thì trang chuyển phòng ngay, không kịp hiện chữ "đã mở khóa".
+
+    Bằng chứng thay thế: phòng nơi nhìn thấy mã tem đã được hạ tầng ghi là hoàn thành.
+    Chỉ `room_changed` là chưa đủ, vì cờ này cũng bật khi phiên nhảy phòng mà khóa chưa mở.
+    """
+    cand = next(
+        (h for h in memory["unverified_hypotheses"] if isinstance(h, dict) and h.get("key") == "candidate_stamp"),
+        None,
+    )
+    if cand is None or _rooms_completed_count(memory) <= int(cand.get("rooms_completed_when_seen", 0)):
+        return
+    _put_verified(
+        memory,
+        "verified_stamp",
+        str(cand.get("value") or ""),
+        durability="durable",
+        channel="action_result",
+        step=step,
+        exact_text="phòng có mã tem này đã mở khóa thành công",
+    )
+    memory["unverified_hypotheses"] = [h for h in memory["unverified_hypotheses"] if h is not cand]
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -113,7 +143,7 @@ def update_memory(
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
     # Dùng (?i:...) chỉ cho phần nhãn để nhóm bắt giá trị chỉ lấy chữ HOA/số (tránh dính chữ nút "Copy").
     m_acc = re.search(
-        r"(?i:tài\s+khoản\s+nhận\s+cọc(?:\s+chính\s+thức)?)\s*[:：]?\s*([A-Z0-9][A-Z0-9_-]{2,}?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Za-z0-9_-]))",
+        r"(?i:tài\s+khoản\s+nhận\s+cọc(?:\s+chính\s+thức)?(?:\s+của\s+[^\n:：]{1,40})?)\s*[:：]?\s*([A-Z0-9][A-Z0-9_-]{2,}?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Za-z0-9_-]))",
         text,
     )
     if m_acc:
@@ -146,7 +176,10 @@ def update_memory(
         )
 
     # 2. Nhóm A — Mã tem ấn bản (LC-xx): chỉ nâng lên verified_facts khi có bằng chứng đã mở khóa
-    stamps = re.findall(r"\b(LC-\d+)\b", combined_text)
+    _promote_stamp_after_room_solved(memory, step=step)
+    # Mã trong ô chọn chỉ là danh sách phương án, không phải mã vừa đọc trên gáy sách.
+    listed = {str(o) for r in refs if isinstance(r, Mapping) for o in (r.get("options") or [])}
+    stamps = [s for s in re.findall(r"\b(LC-\d+)\b", combined_text) if s not in listed]
     is_locked = ("đang khóa" in combined_low) or ("chưa mở" in combined_low)
     is_unlocked = (
         ("đã mở khóa" in combined_low)
@@ -172,7 +205,7 @@ def update_memory(
                 for h in memory["unverified_hypotheses"]
                 if not (isinstance(h, dict) and str(h.get("value", "")) == stamp_code)
             ]
-        else:
+        elif "verified_stamp" not in memory["verified_facts"]:
             _put_unverified(
                 memory,
                 "candidate_stamp",
@@ -181,6 +214,7 @@ def update_memory(
                 exact_text=stamp_code,
                 channel="dom_text",
             )
+            memory["unverified_hypotheses"][-1]["rooms_completed_when_seen"] = _rooms_completed_count(memory)
 
     # 3. Nhóm D — Hạ trạng thái biểu mẫu khi có alert / form_rebuilt / aria_invalid, giữ nguyên dữ kiện bền
     has_invalid_ref = any(isinstance(r, Mapping) and bool(r.get("aria_invalid")) for r in refs)
@@ -188,6 +222,7 @@ def update_memory(
 
     if events["room_changed"] and not form_issue:
         memory["_form_dirty"] = False
+        memory["verified_facts"].pop("form_submission_ready", None)
 
     if form_issue:
         memory["_form_dirty"] = True
@@ -201,7 +236,7 @@ def update_memory(
                 "form_submission_ready",
                 "false",
                 durability="ephemeral",
-                channel="dom_text",
+                channel="page_event",
                 step=step,
                 exact_text=str(alerts[0]) if alerts else "",
                 status="needs_reverify",
