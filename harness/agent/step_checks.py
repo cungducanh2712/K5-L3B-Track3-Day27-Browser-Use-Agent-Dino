@@ -18,8 +18,8 @@ _FORM_FIELDS = ("artifact_stamp", "receiver", "amount", "wallet_source", "return
 _FACT_HINT = {"artifact_stamp": "stamp", "receiver": "receiver", "amount": "amount"}
 
 SHELF_KEY = "shelf_check"  # ctx sống đúng 1 phòng nên kết quả soi ảnh tự hết hạn
-# Mỗi lần soi tốn 2 lượt gọi và vài bước; soi đã hay loại nhầm (public_case_2 loại cả 6 cuốn) nên chỉ soi tối đa
-# 2 cuốn rồi quay về lựa chọn của công cụ kệ ảnh, tránh ăn hết thời gian phòng Mục Lục.
+# Mỗi lần soi tốn 2 lượt gọi và vài bước, và phép soi hay loại nhầm: 4/4 lượt chạy thật loại đúng cuốn công cụ kệ ảnh
+# đã chọn. Nên tin công cụ kệ ảnh, CHỈ soi khi ổ khóa báo mã sai, và soi tối đa 2 cuốn khác.
 MAX_REJECTED = 2
 DESCRIBE_MODEL, COMPARE_MODEL = "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"
 DESCRIBE_PROMPT = (
@@ -191,12 +191,15 @@ def review_shelf_pick(
         wheels = any(str(r.get("name") or "").startswith("Bánh số") for r in _refs(snapshot))
         if not (wheels and snapshot.get("alerts")) or state.get("lock_failed"):
             return None, 0
-        state["lock_failed"] = True
+        state["lock_failed"] = state["settled"]
         state["rejected"].append(state["settled"])
         state["settled"] = 0
     pos = _open_item(snapshot)
     rejected: list[int] = state["rejected"]
     if pos is not None and pos not in rejected:
+        if not state.get("lock_failed"):
+            state["settled"] = pos  # ổ khóa chưa báo sai: giữ lựa chọn của công cụ kệ ảnh, không tốn lượt soi
+            return None, 0
         matched, used = _matches(call_chat, state["request"])
         if matched:
             state["settled"] = pos
@@ -212,10 +215,11 @@ def review_shelf_pick(
     if not slots:
         return None, used
     left = [k for k in sorted(slots) if k not in rejected]
-    if not left or len(rejected) >= MAX_REJECTED:
-        # Loại hết hoặc đã soi đủ số cuốn cho phép: phép soi có thể sai, quay về lựa chọn ban đầu của công cụ kệ ảnh.
-        state["settled"] = rejected[0]
-        left = [rejected[0]]
+    if not left or len(rejected) > MAX_REJECTED:
+        # Loại hết hoặc đã soi đủ số cuốn cho phép: phép soi có thể sai, nên lấy cuốn đầu tiên ổ khóa CHƯA báo sai.
+        fallback = next((k for k in rejected if k != state.get("lock_failed")), rejected[0])
+        state["settled"] = fallback
+        left = [fallback]
     return (_click(slots[left[0]], f"soi vật phẩm vị trí {left[0]}") if left[0] in slots else None), used
 
 
