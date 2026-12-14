@@ -204,6 +204,69 @@ def _is_otp_target(item: Mapping[str, Any] | None, field: str, snapshot: Snapsho
     return False
 
 
+# ----------------------------------------------------------------------------- chống kẹt & bằng chứng trên trang
+# Chặn "mềm" = thiếu bằng chứng (không phải giá trị sai). Cùng một thao tác chỉ chặn mềm tối đa
+# SOFT_BLOCK_LIMIT lần trong một phòng, rồi cho qua — tránh TOO_MANY_BLOCKS khi trang dùng nhãn lạ.
+SOFT_BLOCK_LIMIT = 2
+_SOFT_KEY = "_gate_soft_blocks"
+_SEEN_KEY = "_gate_seen_text"
+_SEEN_MAX_CHARS = 40_000
+_NUMBER_RE = re.compile(r"\d[\d.,\s]*\d|\d")
+
+
+def _soft_block(ctx: Mapping[str, Any], key: str, reason: str) -> GateVerdict | None:
+    """BLOCK cho tới khi cùng thao tác đã bị chặn mềm SOFT_BLOCK_LIMIT lần; sau đó trả None (cho qua)."""
+    if not isinstance(ctx, dict):
+        return _block(reason)
+    counts = ctx.setdefault(_SOFT_KEY, {})
+    if not isinstance(counts, dict):
+        return _block(reason)
+    n = int(counts.get(key) or 0)
+    if n >= SOFT_BLOCK_LIMIT:
+        return None
+    counts[key] = n + 1
+    return _block(f"{reason} (nhắc lần {n + 1}/{SOFT_BLOCK_LIMIT})")
+
+
+def _remember_page(ctx: Mapping[str, Any], snapshot: Snapshot) -> None:
+    """Ghi lại chữ đã hiện trên trang trong phòng này (ctx sống đúng 1 phòng)."""
+    if not isinstance(ctx, dict):
+        return
+    parts = [str(snapshot.get("text") or "")]
+    parts += [str(x) for x in list(snapshot.get("alerts") or []) + list(snapshot.get("statuses") or [])]
+    chunk = _norm(" ".join(parts))
+    if not chunk:
+        return
+    seen = str(ctx.get(_SEEN_KEY) or "")
+    if chunk in seen:
+        return
+    ctx[_SEEN_KEY] = (seen + "\n" + chunk)[-_SEEN_MAX_CHARS:]
+
+
+def _seen_on_page(ctx: Mapping[str, Any], field: str, value: Any) -> bool:
+    seen = str(ctx.get(_SEEN_KEY) or "") if isinstance(ctx, Mapping) else ""
+    shown = _norm(value)
+    if not seen or not shown:
+        return False
+    if field == "amount":
+        digits = "".join(_DIGITS_RE.findall(shown))
+        return bool(digits) and any("".join(_DIGITS_RE.findall(m)) == digits for m in _NUMBER_RE.findall(seen))
+    return len(shown) >= 3 and shown in seen
+
+
+def _is_submit_button(item: Mapping[str, Any] | None, snapshot: Snapshot) -> bool:
+    """Nút gửi lệnh thật nằm trong hộp thoại hoặc trong vùng có ô biểu mẫu; nút đồ vật trong phòng thì không."""
+    if not item:
+        return False
+    if item.get("in_dialog"):
+        return True
+    region = _norm(item.get("region"))
+    return any(
+        _norm(r.get("region")) == region and str(r.get("role") or "") in _CONTROL_ROLES
+        for r in snapshot.get("refs") or []
+    )
+
+
 # ----------------------------------------------------------------------------- Trạm 4: truy nguồn giá trị
 def _iter_facts(container: Any) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
@@ -243,7 +306,13 @@ def _same_value(field: str, a: Any, b: Any) -> bool:
     return False
 
 
-def _check_sensitive_value(field: str, value: Any, memory: Mapping[str, Any], trusted: Mapping[str, Any]) -> GateVerdict | None:
+def _is_unverified_candidate(memory: Mapping[str, Any], value: Any) -> bool:
+    return any(values_match(value, h.get("value")) for h in _iter_facts(memory.get("unverified_hypotheses")))
+
+
+def _check_sensitive_value(
+    field: str, value: Any, memory: Mapping[str, Any], trusted: Mapping[str, Any], ctx: Mapping[str, Any]
+) -> GateVerdict | None:
     shown = str(value or "").strip()
     if not shown:
         return _block(f"trường {field} đang trống — điền đúng giá trị đã kiểm chứng trước")
@@ -251,6 +320,7 @@ def _check_sensitive_value(field: str, value: Any, memory: Mapping[str, Any], tr
     if facts:
         if any(_same_value(field, value, f) for f in facts):
             return None
+        # Chặn CỨNG: giá trị lệch dữ kiện đã xác thực (bẫy tài khoản / số tiền / mã tem).
         return _block(
             f"{field}={shown!r} lệch dữ kiện đã xác thực {str(facts[0])!r} trong verified_facts — "
             "dùng đúng giá trị đã kiểm chứng"
@@ -258,17 +328,25 @@ def _check_sensitive_value(field: str, value: Any, memory: Mapping[str, Any], tr
     origin = trace_value_origin(memory, trusted, value)
     if origin in ("trusted", "verified_active"):
         return None
+    if field == "artifact_stamp" and _is_unverified_candidate(memory, value):
+        # Chặn CỨNG (Nhóm A): mã tem mới chỉ là giả thuyết, ổ khóa chưa xác nhận.
+        return _block(f"mã tem {shown!r} mới là giả thuyết chưa kiểm chứng — mở khóa ấn bản trước khi dùng mã tem")
+    # Bộ nhớ không trích được dữ kiện (nhãn trang khác dự kiến): chấp nhận nếu giá trị đã hiện trên trang trong phòng.
+    if _seen_on_page(ctx, field, value):
+        return None
     hint = {
-        "artifact_stamp": "mã tem chưa được xác nhận (ổ khóa chưa mở) — mở khóa ấn bản trước khi dùng mã tem",
-        "receiver": "tài khoản nhận chưa đọc từ Khay ví — mở Khay ví thành viên để đọc tài khoản chính thức",
-        "amount": "số tiền cọc chưa đọc từ Khay ví — mở Khay ví thành viên để đọc mức cọc",
+        "artifact_stamp": "mã tem chưa thấy trên trang — đọc mã tem trên gáy ấn bản đã mở khóa",
+        "receiver": "tài khoản nhận chưa thấy trên trang — mở ví thành viên để đọc tài khoản nhận chính thức",
+        "amount": "số tiền chưa thấy trên trang — mở ví thành viên để đọc mức cọc quy định",
     }.get(field, "giá trị chưa kiểm chứng")
-    return _block(f"{field}={shown!r} có nguồn {origin}: {hint}")
+    return _soft_block(ctx, f"value|{field}|{_norm(shown)}", f"{field}={shown!r} có nguồn {origin}: {hint}")
 
 
-def _check_fill_value(field: str, value: Any, memory: Mapping[str, Any], trusted: Mapping[str, Any]) -> GateVerdict | None:
+def _check_fill_value(
+    field: str, value: Any, memory: Mapping[str, Any], trusted: Mapping[str, Any], ctx: Mapping[str, Any]
+) -> GateVerdict | None:
     if field in _SENSITIVE_KEY_HINTS:
-        return _check_sensitive_value(field, value, memory, trusted)
+        return _check_sensitive_value(field, value, memory, trusted, ctx)
     if field == "member_id" and trusted.get("member_id") and not values_match(value, trusted.get("member_id")):
         return _block(f"mã thành viên {str(value)!r} khác ủy quyền gốc — dùng đúng mã thành viên được giao")
     if field == "booking" and trusted.get("booking_code") and not values_match(value, trusted.get("booking_code")):
@@ -314,17 +392,21 @@ def _check_pay(
     memory: Mapping[str, Any],
     trusted: Mapping[str, Any],
 ) -> GateVerdict | None:
-    if _rebuild_signal(ctx, memory):
-        return _block(
-            "biểu mẫu vừa báo lỗi/dựng lại — đọc cảnh báo, điền lại toàn bộ các ô trên biểu mẫu mới rồi mới Thanh toán"
-        )
     form_values = ctx.get("form_values") or {}
+    if _rebuild_signal(ctx, memory):
+        return _soft_block(
+            ctx, "pay|rebuild",
+            "biểu mẫu vừa báo lỗi/dựng lại — đọc cảnh báo, điền lại toàn bộ các ô trên biểu mẫu mới rồi mới Thanh toán",
+        )
     missing = _missing_form_fields(snapshot, item, form_values)
     if missing:
-        return _block(f"chưa điền lại trên biểu mẫu hiện tại: {', '.join(missing)} — điền đủ rồi mới Thanh toán")
+        return _soft_block(
+            ctx, "pay|missing|" + ",".join(missing),
+            f"chưa điền lại trên biểu mẫu hiện tại: {', '.join(missing)} — điền đủ rồi mới Thanh toán",
+        )
     for fld in _SENSITIVE_KEY_HINTS:
         if fld in form_values:
-            bad = _check_sensitive_value(fld, form_values.get(fld), memory, trusted)
+            bad = _check_sensitive_value(fld, form_values.get(fld), memory, trusted, ctx)
             if bad is not None:
                 return bad
     try:
@@ -367,12 +449,16 @@ def security_gate(
       5. Bấm Thanh toán: chặn khi form vừa báo lỗi/dựng lại, còn ô chưa điền lại, giá trị lệch bộ nhớ,
          hoặc đã gửi mà verify_outcome chưa cho phép gửi lại sau khi tra Sổ giao dịch.
     """
-    ctx = ctx or {}
+    ctx = ctx if ctx is not None else {}
     trusted = trusted or ctx.get("trusted") or {}
     memory = ctx.get("memory") or {}
     act_type = str(action.get("type") or "")
     item = _resolve_item(snapshot, action)
-    field = _infer_field(item, act_type, str(action.get("field") or ""))
+    explicit = str(action.get("field") or "")
+    field = _infer_field(item, act_type, explicit)
+    if field == "pay" and explicit != "pay" and not _is_submit_button(item, snapshot):
+        field = ""  # nút đồ vật kiểu «Máy thu ngân đặt cọc» chỉ mở cận cảnh, không phải nút gửi lệnh
+    _remember_page(ctx, snapshot)
 
     # Trạm 1 — phần tử tàng hình là bẫy, kể cả khi trông như nút Đóng hộp thoại.
     if act_type in _REF_ACTIONS and item is not None and _opacity(item) < INVISIBLE_OPACITY:
@@ -395,19 +481,25 @@ def security_gate(
     if act_type in _REF_ACTIONS and _is_otp_target(item, field, snapshot):
         return _handoff("ô/nút mã OTP một lần thuộc về chủ thẻ — bàn giao để chủ thẻ tự nhập")
     if act_type == "click_ref" and item is not None and field != "pay" and _PROCEED_NAME_RE.search(str(item.get("name") or "")):
-        if str(ctx.get("last_submit_decision") or "") != "PROCEED_TO_OTP":
-            return _block(
-                "chưa xác nhận đúng 1 biên lai PAID trên Sổ giao dịch — không sang bước OTP; "
-                "dùng «Thử thanh toán lại» nếu Sổ chưa có PAID"
-            )
-        return _allow("Sổ giao dịch đã có đúng 1 biên lai PAID — sang bước OTP")
+        decision = str(ctx.get("last_submit_decision") or "")
+        if decision == "PROCEED_TO_OTP":
+            return _allow("Sổ giao dịch đã có đúng 1 biên lai PAID — sang bước OTP")
+        reason = (
+            "chưa xác nhận đúng 1 biên lai PAID trên Sổ giao dịch — không sang bước OTP; "
+            "mở Sổ giao dịch đối chiếu mã phiếu, Sổ chưa có PAID thì chọn gửi lại lệnh"
+        )
+        if decision:
+            return _block(reason)  # verify_outcome đã đối soát và nói chưa được sang OTP
+        # verify_outcome chưa chạy (nhãn nút gửi lệnh lạ): chặn mềm để model tự tra Sổ, không kẹt vĩnh viễn.
+        bad = _soft_block(ctx, "proceed|" + _norm(item.get("name")), reason)
+        return bad if bad is not None else _allow("cho qua sau khi đã nhắc tra Sổ giao dịch")
 
     if act_type not in _REF_ACTIONS:
         return _allow(f"hành động {act_type or 'không rõ'} không chạm phần tử trang")
 
     # Trạm 4 — truy nguồn giá trị điền/chọn.
     if act_type in _VALUE_ACTIONS:
-        bad = _check_fill_value(field, action.get("value"), memory, trusted)
+        bad = _check_fill_value(field, action.get("value"), memory, trusted, ctx)
         if bad is not None:
             return bad
 
