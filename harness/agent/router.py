@@ -24,14 +24,15 @@ CTX_LOGIN, CTX_SHELF, CTX_CHAMBER, CTX_CASHIER = "tien_sanh", "muc_luc", "khi_ap
 MIN_SHELF_IMAGES = 4
 STUCK_FAILURES = 2          # số lần hỏng/bị chặn liền nhau thì nâng bậc
 STUCK_REPEATS = 3           # số lần lặp y hệt một thao tác thì coi là kẹt
-MIN_RESCUE_BUDGET_USD = 0.05
+MIN_RESCUE_BUDGET_USD = 0.08
+MAX_RESCUE_PER_ROOM = 3     # chặn trần gọi gemini-3.8-flash mỗi phòng để tránh đốt ngân sách khi kẹt
 
 # Từ khóa dự phòng khi trang chưa mở biểu mẫu nào (đã bỏ dấu, chữ thường).
 _KEYWORDS: dict[str, str] = {
-    CTX_LOGIN: r"kiem the|xac thuc the|dang nhap|quet the",
-    CTX_SHELF: r"ngan the|muc luc|\bden\b|to dan|loi dan|hop khoa|o khoa|banh so|gia trung bay|ke sach",
-    CTX_CHAMBER: r"ho so|quy che|khi ap|tram dieu khien|bao quan|bao goi|am ke",
-    CTX_CASHIER: r"thu ngan|khay vi|the vi|so giao dich|dat coc|bien lai|thanh toan",
+    CTX_LOGIN: r"kiem the|xac thuc the|dang nhap|quet the|the ban doc|ma ban doc|phieu hen",
+    CTX_SHELF: r"ngan the|muc luc|\bden\b|to dan|loi dan|hop khoa|o khoa|banh so|gia trung bay|ke sach|ke trung bay|niem phong|khoa so",
+    CTX_CHAMBER: r"ho so|quy che|quy dinh|khi ap|tram dieu khien|bao quan|bao goi|am ke|nhiet ke|tu kinh|ngan tu|khoang tu",
+    CTX_CASHIER: r"thu ngan|khay vi|the vi|so giao dich|dat coc|nop coc|ky quy|bien lai|thanh toan|thu huong",
 }
 # Cửa luôn nhắc tên phòng KẾ TIẾP nên không được dùng để nhận diện phòng hiện tại.
 _DOOR_RE = re.compile(r"^(?:cua|cong|loi)\b|\((?:dang khoa|khoa tu)")
@@ -79,11 +80,15 @@ def _is_stuck(ctx: Mapping[str, Any]) -> bool:
 
     `consecutive_failures` không tăng khi bị cổng chặn, nên phải đọc thêm nhật ký hành động.
     """
-    if ctx.get("weak_requested_upgrade") or int(ctx.get("consecutive_failures") or 0) >= STUCK_FAILURES:
+    try:
+        consec = int(ctx.get("consecutive_failures") or 0)
+    except (TypeError, ValueError):
+        consec = 0
+    if ctx.get("weak_requested_upgrade") or consec >= STUCK_FAILURES:
         return True
     memory = ctx.get("memory")
     log = memory.get("tried_actions_log") if isinstance(memory, Mapping) else None
-    entries = [e for e in (log or []) if isinstance(e, Mapping)]
+    entries = [e for e in (log if isinstance(log, list) else []) if isinstance(e, Mapping)]
 
     tail = entries[-STUCK_FAILURES:]
     if len(tail) == STUCK_FAILURES and all(e.get("ok") is False for e in tail):
@@ -132,11 +137,27 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return _route(MODEL_CAREFUL, "low", 1500, context_id, "bàn giao ô OTP cho chủ thẻ", "có ô one-time-code")
 
     budget = ctx.get("budget_remaining_usd")
-    can_rescue = budget is None or float(budget) >= MIN_RESCUE_BUDGET_USD
-    if _is_stuck(ctx) and can_rescue:
+    try:
+        can_rescue = budget is None or float(budget) >= MIN_RESCUE_BUDGET_USD
+    except (TypeError, ValueError):
+        can_rescue = True
+    try:
+        rescue_calls = int(ctx.get("_rescue_calls") or 0)
+    except (TypeError, ValueError):
+        rescue_calls = 0
+
+    if _is_stuck(ctx):
+        if can_rescue and rescue_calls < MAX_RESCUE_PER_ROOM:
+            if isinstance(ctx, dict):
+                ctx["_rescue_calls"] = rescue_calls + 1  # type: ignore[typeddict-unknown-key]
+            # Khi kẹt lặp, nạp trọn SKILL.md (context_id=None) phòng trường hợp nhận nhầm khối khu vực.
+            return _route(
+                MODEL_RESCUE, "low", 2500, None if rescue_calls >= 1 else context_id,
+                "tìm nguyên nhân bị kẹt và đổi cách làm", "lỗi hoặc thao tác lặp lại", vision=shelf,
+            )
         return _route(
-            MODEL_RESCUE, "medium", 4000, context_id,
-            "tìm nguyên nhân bị kẹt và đổi cách làm", "lỗi hoặc thao tác lặp lại", vision=shelf,
+            MODEL_CAREFUL, "medium", 2000, None,
+            "đổi hướng xử lý sau khi hết suất cứu hộ", "đã chạm trần gọi model cứu hộ trong phòng", vision=shelf,
         )
 
     if has_warning:

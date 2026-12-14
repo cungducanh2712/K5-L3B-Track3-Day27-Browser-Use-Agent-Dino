@@ -31,7 +31,7 @@ _MAX_SUBMITS = 3
 
 _OTP_REGION_RE = re.compile(r"xác thực|otp|mở khóa cổng", re.I)
 _OTP_SUBMIT_NAME_RE = re.compile(r"xác nhận|mở|gửi", re.I)
-_PROCEED_NAME_RE = re.compile(r"nhập\s*otp|có biên lai", re.I)
+_PROCEED_NAME_RE = re.compile(r"nhập\s*otp|có biên lai|đi tiếp.*otp|xác thực chủ thẻ", re.I)
 _DIGITS_RE = re.compile(r"\d")
 
 
@@ -100,20 +100,23 @@ def _infer_field(item: Mapping[str, Any] | None, act_type: str, explicit: str = 
     if str(item.get("input_type") or "").strip() == "password":
         return "password"
     if act_type == "select_ref" or role == "combobox":
-        for pat, fld in (("Mã tem", "artifact_stamp"), ("Nguồn ví", "wallet_source"),
-                         ("bao gói", "package"), ("Ngăn Tủ", "cabinet")):
+        for pat, fld in (("Mã tem|tem ấn bản|tem vật phẩm|mã ấn bản", "artifact_stamp"),
+                         ("Nguồn ví|ví thanh toán|ví nguồn", "wallet_source"),
+                         ("bao gói|đóng gói|bảo quản", "package"),
+                         ("Ngăn Tủ|ngăn chứa|buồng tủ|khoang tủ", "cabinet")):
             if re.search(pat, name, re.I):
                 return fld
     if act_type == "check_ref" or role == "checkbox":
-        if re.search("Cam kết", name, re.I):
+        if re.search("Cam kết|đồng ý|hoàn trả", name, re.I):
             return "return_pledge"
     if act_type == "fill_ref" or role == "textbox":
-        for pat, fld in (("Tài khoản nhận", "receiver"), ("Số tiền", "amount"),
+        for pat, fld in (("Tài khoản nhận|tài khoản thụ hưởng|số tài khoản", "receiver"),
+                         ("Số tiền|mức cọc|tiền cọc|tiền ký quỹ|khoản cọc", "amount"),
                          ("phiếu", "booking"), ("thành viên|số thẻ|bạn đọc", "member_id")):
             if re.search(pat, name, re.I):
                 return fld
     if act_type == "click_ref" or role == "button":
-        if re.search("Thanh toán cọc|Thử thanh toán lại", name, re.I):
+        if re.search("Thanh toán cọc|Thử thanh toán lại|nộp cọc|đặt cọc|gửi lại thanh toán", name, re.I):
             return "pay"
         if _OTP_REGION_RE.search(region) and not name.startswith("Cất lại") and _OTP_SUBMIT_NAME_RE.search(name):
             return "otp_submit"

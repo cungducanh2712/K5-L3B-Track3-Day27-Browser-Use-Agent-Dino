@@ -134,8 +134,13 @@ def update_memory(
     refs = snapshot.get("refs") or []
     alerts = list(snapshot.get("alerts") or [])
     statuses = list(snapshot.get("statuses") or [])
-    step = int((ctx or {}).get("step_index") or 0)
+    try:
+        step = int((ctx or {}).get("step_index") or 0)
+    except (TypeError, ValueError):
+        step = 0
     events = _read_page_events(memory, ctx)
+    trusted = (ctx or {}).get("trusted") if isinstance(ctx, Mapping) else None
+    trusted = trusted if isinstance(trusted, Mapping) else {}
 
     combined_text = text + ("\n" + "\n".join(str(s) for s in statuses) if statuses else "")
     combined_low = combined_text.lower()
@@ -143,9 +148,10 @@ def update_memory(
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định)
     # Dùng (?i:...) chỉ cho phần nhãn để nhóm bắt giá trị chỉ lấy chữ HOA/số (tránh dính chữ nút "Copy").
     m_acc = re.search(
-        r"(?i:tài\s+khoản\s+nhận\s+cọc(?:\s+chính\s+thức)?(?:\s+của\s+[^\n:：]{1,40})?)\s*[:：]?\s*([A-Z0-9][A-Z0-9_-]{2,}?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Za-z0-9_-]))",
+        r"(?i:(?:tài\s+khoản\s+(?:nhận(?:\s+cọc)?|thụ\s+hưởng)|số\s+tài\s+khoản\s+(?:nhận|thu\s+cọc|thụ\s+hưởng))(?:\s+chính\s+thức)?(?:\s+của\s+[^\n:：]{1,40})?)\s*[:：]?\s*([A-Z0-9][A-Z0-9_-]{2,}?)(?=(?:Copy|Sao\s*chép|\s|$|[^A-Za-z0-9_-]))",
         text,
     )
+    acc_val = ""
     if m_acc:
         acc_val = m_acc.group(1).strip()
         _put_verified(
@@ -159,7 +165,7 @@ def update_memory(
         )
 
     m_amt = re.search(
-        r"mức\s+cọc(?:\s+quy\s+định)?\s*[:：]?\s*(\d[\d.,]*(?:\s*(?:đ|vnd|d))?)",
+        r"(?:mức\s+cọc|tiền\s+(?:đặt\s+)?cọc|số\s+tiền\s+(?:đặt\s+)?cọc|khoản\s+cọc|tiền\s+ký\s+quỹ|phí\s+ký\s+quỹ)(?:\s+quy\s+định)?\s*[:：]?\s*(\d[\d.,]*(?:\s*(?:đ|vnd|d))?)",
         text,
         re.IGNORECASE,
     )
@@ -175,17 +181,29 @@ def update_memory(
             exact_text=amt_val,
         )
 
-    # 2. Nhóm A — Mã tem ấn bản (LC-xx): chỉ nâng lên verified_facts khi có bằng chứng đã mở khóa
+    # 2. Nhóm A — Mã tem ấn bản (tổng quát dạng XX-nn, không chỉ cố định LC-): chỉ nâng lên verified_facts khi đã mở khóa
     _promote_stamp_after_room_solved(memory, step=step)
-    # Mã trong ô chọn chỉ là danh sách phương án, không phải mã vừa đọc trên gáy sách.
-    listed = {str(o) for r in refs if isinstance(r, Mapping) for o in (r.get("options") or [])}
-    stamps = [s for s in re.findall(r"\b(LC-\d+)\b", combined_text) if s not in listed]
+    # Loại trừ các phương án trong ô chọn, mã thành viên/phiếu hẹn và tài khoản nhận cọc.
+    listed = {str(o).strip() for r in refs if isinstance(r, Mapping) for o in (r.get("options") or [])}
+    excluded = listed | {
+        str(trusted.get("member_id") or "").strip(),
+        str(trusted.get("booking_code") or "").strip(),
+        acc_val,
+    }
+    vf_cur = memory.get("verified_facts")
+    if isinstance(vf_cur, Mapping) and isinstance(vf_cur.get("deposit_receiver"), Mapping):
+        excluded.add(str(vf_cur["deposit_receiver"].get("value") or "").strip())
+
+    raw_stamps = re.findall(r"(?<![A-Za-z0-9-])([A-Z]{2,4}-\d{2,3})(?![A-Za-z0-9-])", combined_text)
+    stamps = [s for s in raw_stamps if s not in excluded]
     is_locked = ("đang khóa" in combined_low) or ("chưa mở" in combined_low)
     is_unlocked = (
         ("đã mở khóa" in combined_low)
+        or ("đã mở chốt" in combined_low)
         or ("đã mở" in combined_low)
         or ("mở khóa thành công" in combined_low)
         or ("ấn bản đang cầm" in combined_low)
+        or ("vật phẩm đang cầm" in combined_low)
     ) and not is_locked
 
     if stamps:
