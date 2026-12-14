@@ -300,6 +300,10 @@ def _active_fact_values(memory: Mapping[str, Any], field: str) -> list[Any]:
 def _same_value(field: str, a: Any, b: Any) -> bool:
     if values_match(a, b):
         return True
+    if field == "artifact_stamp":
+        # Nhãn phương án có thể kèm mô tả («LC-89 · Thơ»): khớp khi chứa TRỌN mã đã xác thực.
+        token = _norm(b)
+        return bool(token) and re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", _norm(a)) is not None
     if field == "amount":
         da, db = "".join(_DIGITS_RE.findall(str(a))), "".join(_DIGITS_RE.findall(str(b)))
         return bool(da) and da == db

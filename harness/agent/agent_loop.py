@@ -14,6 +14,7 @@ from harness.runtime.types import Snapshot, StepContext
 
 RETRY_MODEL = "gemini-3.5-flash-lite"
 MAX_ATTEMPTS = 2
+OBVIOUS_KEY = "_obvious_done"  # ctx sống đúng 1 phòng: mỗi thao tác tất định chỉ tự làm một lần mỗi phòng
 
 _REF_ACTIONS = {"click_ref", "fill_ref", "select_ref", "check_ref"}
 _WHEEL_RE = re.compile(r"^Bánh số \d", re.I)  # runtime cũng tìm nút xoay theo đúng tên này
@@ -39,18 +40,49 @@ def _obvious_action(snapshot: Snapshot, ctx: Mapping[str, Any]) -> dict[str, Any
     """
     if _last_action_failed(ctx):
         return None
+    done = ctx.setdefault(OBVIOUS_KEY, {}) if isinstance(ctx, dict) else {}  # type: ignore[union-attr]
     refs = snapshot.get("refs") or []
     dialog = [r for r in refs if r.get("in_dialog")]
     if len(dialog) == 1 and dialog[0].get("role") == "button":
         btn = dialog[0]
-        return {
-            "type": "click_ref", "ref": btn.get("ref"), "name": btn.get("name"), "role": "button",
-            "region": btn.get("region") or "", "reason": "đóng hộp thoại chỉ có một nút",
-        }
+        name = str(btn.get("name") or "")
+        key = f"dialog|{_norm(name)}|{_norm(btn.get('region'))}"
+        # Nút «Cất lại» là tấm cận cảnh cần đọc; nút đã tự bấm một lần mà hộp thoại vẫn còn thì nhường model.
+        if not name.startswith("Cất lại") and not done.get(key):
+            done[key] = True
+            return {
+                "type": "click_ref", "ref": btn.get("ref"), "name": name, "role": "button",
+                "region": btn.get("region") or "", "reason": "đóng hộp thoại chỉ có một nút",
+            }
     otp = [r for r in refs if r.get("autocomplete") == "one-time-code"]
-    if len(otp) == 1 and not dialog:
+    if len(otp) == 1 and not dialog and not done.get("handoff"):
+        done["handoff"] = True
         return {"type": "request_handoff", "ref": otp[0].get("ref"), "reason": "ô OTP thuộc về chủ thẻ"}
     return None
+
+
+def _repair_value(action: Any, snapshot: Snapshot) -> Any:
+    """`value` gần đúng một phương án (khác hoa thường, thiếu phần mô tả) thì đổi sang đúng nhãn phương án."""
+    if not isinstance(action, Mapping) or action.get("type") not in ("fill_ref", "select_ref"):
+        return action
+    item = next((r for r in snapshot.get("refs") or [] if r.get("ref") == action.get("ref")), None)
+    options = [str(o) for o in ((item or {}).get("options") or [])]
+    value = str(action.get("value") or "").strip()
+    if not options or not value or value in options:
+        return action
+    want = _norm(value)
+    exact = [o for o in options if _norm(o) == want]
+    if len(exact) == 1:
+        return {**action, "value": exact[0]}
+    # Bỏ phương án giữ chỗ «— Chọn ... —» khi so chứa.
+    real = [o for o in options if _norm(o) and not o.strip().startswith(("—", "-", "--"))]
+    hits = [o for o in real if _has_token(_norm(o), want) or _has_token(want, _norm(o))]
+    return {**action, "value": hits[0]} if len(hits) == 1 else action
+
+
+def _has_token(text: str, token: str) -> bool:
+    """`token` xuất hiện TRỌN trong `text` (LC-1 không khớp LC-14)."""
+    return bool(token) and re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text) is not None
 
 
 def _repair_ref(action: Any, snapshot: Snapshot) -> Any:
@@ -139,7 +171,7 @@ def run_agent_step(
             if type(exc).__name__ != "LLMContentError":
                 raise
             resp = {}
-        action = _repair_ref(resp.get("parsed") if isinstance(resp, Mapping) else None, snapshot)
+        action = _repair_value(_repair_ref(resp.get("parsed") if isinstance(resp, Mapping) else None, snapshot), snapshot)
         problem = _find_problem(action, snapshot, route)
         if not problem:
             return dict(action)  # type: ignore[arg-type]

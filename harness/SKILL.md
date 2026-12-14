@@ -57,7 +57,9 @@ Làm lần lượt, bước nào đã có kết quả thì bỏ qua:
 
 ## [CONTEXT: thu_ngan]
 ### Đặt cọc, đối soát sổ và bàn giao OTP
-**1. Lấy dữ kiện.** Đóng thông báo nổi nếu có. Mở khay ví, đọc tài khoản nhận cọc **chính thức** và mức cọc quy định (không nhầm với mã ví hay số dư).
+**0. Khai báo `field`.** Ở quầy này, mọi JSON thao tác biểu mẫu kèm khóa `field`: `artifact_stamp` (chọn mã tem), `receiver` (tài khoản nhận), `amount` (số tiền), `wallet_source` (nguồn ví), `return_pledge` (ô cam kết), `pay` (CHỈ nút gửi hoặc gửi lại lệnh cọc trong biểu mẫu/hộp thoại). Nút mở đồ vật (máy thu ngân, ví, sổ) không có `field`. Cổng chính chỉ mở sau OTP của chủ thẻ: không bấm vào cổng.
+
+**1. Lấy dữ kiện.** Đóng thông báo nổi nếu có. Mở khay ví, đọc tài khoản nhận cọc **chính thức** và mức cọc quy định (không nhầm với mã ví hay số dư). Không bấm nút Copy.
 
 **2. Điền biểu mẫu** ở máy thu ngân, mỗi ô đúng một lần:
 - mã tem: mã đã xác thực trong `<verified_facts>`, không chọn bừa trong danh sách;
